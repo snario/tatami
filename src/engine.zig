@@ -368,6 +368,8 @@ pub const Workspace = struct {
     /// Every tile fills the workspace, stacked; focus and swap walk the stack in layout
     /// order. The tree stays as it is underneath, so turning it off brings the tiles back.
     accordion: bool = false,
+    /// Moved to its display by move-workspace: lives there whatever its pin says.
+    moved: bool = false,
     label: command.Label = .{},
     /// The display change before which this workspace was last seen showing on a monitor,
     /// 0 for never. A display that comes back shows what it showed when it went away.
@@ -453,9 +455,12 @@ pub const Engine = struct {
     notes: [notes_max]Note,
     notes_count: u32,
     stats: Stats,
+    /// The configuration changed since the last step: pins are checked again.
+    pins_dirty: bool,
 
     pub fn init(engine: *Engine, config: *const Config) void {
         engine.config = config.*;
+        engine.pins_dirty = false;
         engine.forest.init();
         for (&engine.windows) |*window| window.* = .{};
         for (&engine.apps) |*app| app.* = .{};
@@ -493,6 +498,61 @@ pub const Engine = struct {
         for (&engine.windows) |*window| {
             if (window.id != 0) window.rules_applied = std.math.maxInt(u64);
         }
+        // Pins may now put a shown workspace on another display: settled at the next
+        // step, which also lays the windows out again.
+        engine.pins_dirty = true;
+    }
+
+    fn pins_apply(engine: *Engine) void {
+        if (!engine.pins_dirty) return;
+        engine.pins_dirty = false;
+        if (!engine.pins_settle()) return;
+        if (engine.window_find(engine.focused_window)) |window| {
+            if (!engine.workspace_visible(window.workspace)) engine.workspace_show(window.workspace);
+            engine.focused_monitor = engine.workspace_monitor(window.workspace);
+        }
+    }
+
+    /// Moves a workspace, its windows and its number, to a monitor, where it shows and
+    /// takes focus. The monitor it leaves shows another of its own.
+    fn workspace_move_to(engine: *Engine, workspace: u8, monitor: u8) void {
+        assert(monitor < engine.monitors_count);
+        const from = engine.workspace_monitor(workspace);
+        if (from == monitor) return engine.workspace_focus(workspace);
+        const shown = engine.monitors[from].workspace == workspace;
+        if (shown) engine.monitors[from].workspace = workspace_none;
+        engine.workspaces[workspace].display = engine.monitors[monitor].display;
+        engine.workspaces[workspace].moved = true;
+        assert(engine.workspace_monitor(workspace) == monitor);
+        if (shown) engine.monitors[from].workspace = engine.workspace_pick(from);
+        engine.workspace_focus(workspace);
+        for (&engine.windows) |*window| {
+            if (window.id != 0) window.desired_valid = false;
+        }
+    }
+
+    /// A monitor that shows a workspace pinned to another one gives it up and picks one of
+    /// its own. Returns whether anything changed.
+    fn pins_settle(engine: *Engine) bool {
+        if (engine.monitors_count == 0) return false;
+        var changed = false;
+        for (engine.monitors[0..engine.monitors_count], 0..) |*monitor, index| {
+            if (monitor.workspace == workspace_none) continue;
+            if (engine.workspace_monitor(monitor.workspace) == index) continue;
+            monitor.workspace = workspace_none;
+            changed = true;
+        }
+        if (!changed) return false;
+        for (engine.monitors[0..engine.monitors_count], 0..) |*monitor, index| {
+            if (monitor.workspace == workspace_none) {
+                monitor.workspace = engine.workspace_pick(@intCast(index));
+            }
+        }
+        for (&engine.windows) |*window| {
+            if (window.id != 0) window.desired_valid = false;
+        }
+        engine.focus_stale = true;
+        return true;
     }
 
     pub fn reply(engine: *const Engine) []const u8 {
@@ -510,6 +570,7 @@ pub const Engine = struct {
         const focus_before = engine.focused_window;
         const workspace_before = engine.workspace_current();
         engine.stats.events += 1;
+        if (engine.monitors_count > 0) engine.pins_apply();
         switch (event) {
             .monitors_changed => |list| engine.on_monitors_changed(list),
             .app_launched => |info| engine.on_app_launched(info),
@@ -651,7 +712,7 @@ pub const Engine = struct {
         return null;
     }
 
-    fn main_monitor(engine: *const Engine) u8 {
+    pub fn main_monitor(engine: *const Engine) u8 {
         assert(engine.monitors_count > 0);
         for (engine.monitors[0..engine.monitors_count], 0..) |*monitor, index| {
             if (monitor.main) return @intCast(index);
@@ -663,6 +724,20 @@ pub const Engine = struct {
     pub fn workspace_monitor(engine: *const Engine, workspace: u8) u8 {
         assert(workspace < workspaces_max);
         assert(engine.monitors_count > 0);
+        const moved = engine.workspaces[workspace].moved;
+        if (engine.monitors_count > 1 and workspace < config_module.pins_max and !moved) {
+            switch (engine.config.pins[workspace]) {
+                .none => {},
+                .main => return engine.main_monitor(),
+                .other => {
+                    const main = engine.main_monitor();
+                    var index: u8 = 0;
+                    while (index < engine.monitors_count) : (index += 1) {
+                        if (index != main) return index;
+                    }
+                },
+            }
+        }
         const display = engine.workspaces[workspace].display;
         for (engine.monitors[0..engine.monitors_count], 0..) |*monitor, index| {
             if (monitor.display == display) return @intCast(index);
@@ -767,6 +842,7 @@ pub const Engine = struct {
                 monitor.workspace = engine.workspace_pick(@intCast(index));
             }
         }
+        _ = engine.pins_settle();
         engine.focused_monitor = engine.monitor_by_display(focused_display);
         engine.recent_monitor = engine.monitor_by_display(recent_display);
         if (engine.window_find(engine.focused_window)) |window| {
@@ -1135,8 +1211,8 @@ pub const Engine = struct {
     fn workspace_pick(engine: *Engine, monitor: u8) u8 {
         const display = engine.monitors[monitor].display;
         if (engine.workspace_remembered(display)) |workspace| {
-            assert(engine.workspace_monitor(workspace) == monitor);
-            return workspace;
+            // A pinned workspace may remember a display it no longer lives on.
+            if (engine.workspace_monitor(workspace) == monitor) return workspace;
         }
         var pass: u32 = 0;
         while (pass < 4) : (pass += 1) {
@@ -1207,7 +1283,7 @@ pub const Engine = struct {
     fn workspace_focus(engine: *Engine, workspace: u8) void {
         if (engine.monitors_count == 0) return;
         if (!engine.workspace_visible(workspace)) {
-            if (engine.workspace_empty(workspace)) {
+            if (engine.workspace_empty(workspace) and !engine.workspaces[workspace].moved) {
                 // Empty workspaces open on the monitor in use.
                 const display = engine.monitors[engine.focused_monitor].display;
                 engine.workspaces[workspace].display = display;
@@ -1219,7 +1295,9 @@ pub const Engine = struct {
         if (monitor != engine.focused_monitor) {
             engine.recent_monitor = engine.focused_monitor;
             engine.focused_monitor = monitor;
-            engine.emit(.{ .warp_mouse = engine.monitors[monitor].frame });
+            if (engine.config.mouse_follows_focus) {
+                engine.emit(.{ .warp_mouse = engine.monitors[monitor].frame });
+            }
         }
         const candidate = engine.workspace_focus_candidate(workspace);
         if (candidate != 0) {
@@ -2562,6 +2640,14 @@ pub const Engine = struct {
                 const monitor = engine.monitor_resolve(move.target) orelse return;
                 engine.window_send(window, engine.monitors[monitor].workspace, move.follow);
             },
+            .move_workspace => |move| {
+                const monitor = engine.monitor_resolve(move.monitor) orelse return;
+                const workspace = if (move.workspace) |target|
+                    engine.workspace_resolve(target) orelse return
+                else
+                    engine.workspace_current();
+                engine.workspace_move_to(workspace, monitor);
+            },
             .grid => |grid| engine.command_grid(grid),
             .move_floating => |delta| {
                 const window = engine.focused() orelse return;
@@ -3339,7 +3425,8 @@ pub const Engine = struct {
         const origin = window.workspace;
         const was_focused = engine.focused_window == window.id;
         window.sticky = false;
-        if (engine.workspace_empty(target) and !engine.workspace_visible(target)) {
+        const target_moved = engine.workspaces[target].moved;
+        if (engine.workspace_empty(target) and !engine.workspace_visible(target) and !target_moved) {
             const display = engine.monitors[engine.workspace_monitor(origin)].display;
             engine.workspaces[target].display = display;
         }

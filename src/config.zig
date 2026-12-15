@@ -47,6 +47,12 @@ pub const Binding = struct {
     source: Span,
 };
 
+/// Which display a workspace lives on while more than one is connected: the main one
+/// (the display with the menu bar) or the first other one. With one display every
+/// workspace is on it.
+pub const Pin = enum { none, main, other };
+pub const pins_max = 16;
+
 pub const RuleAction = union(enum) {
     float,
     tile,
@@ -183,6 +189,8 @@ const LineError = error{
     TooManyRules,
     BadGap,
     BadBorder,
+    BadPin,
+    BadMouse,
     BadRule,
     BadAction,
     BadMode,
@@ -206,6 +214,9 @@ pub const Config = struct {
     modes: [modes_max]Span,
     modes_count: u8,
     strings: command.StringPool,
+    pins: [pins_max]Pin,
+    /// Move the pointer to a monitor when focus goes there.
+    mouse_follows_focus: bool,
 
     pub fn init(config: *Config) void {
         config.gap_inner = 0;
@@ -217,6 +228,8 @@ pub const Config = struct {
         config.bindings_count = 0;
         config.rules_count = 0;
         config.strings = .{};
+        config.pins = @splat(.none);
+        config.mouse_follows_focus = true;
         config.modes[0] = config.strings.add("main") catch unreachable;
         config.modes_count = 1;
     }
@@ -336,7 +349,35 @@ pub const Config = struct {
         if (std.mem.eql(u8, directive, "border")) return config.load_border(rest);
         if (std.mem.eql(u8, directive, "bind")) return config.load_binding(rest);
         if (std.mem.eql(u8, directive, "rule")) return config.load_rule(rest);
+        if (std.mem.eql(u8, directive, "pin")) return config.load_pin(rest);
+        if (std.mem.eql(u8, directive, "mouse-follows-focus")) {
+            if (std.mem.eql(u8, rest, "on")) {
+                config.mouse_follows_focus = true;
+            } else if (std.mem.eql(u8, rest, "off")) {
+                config.mouse_follows_focus = false;
+            } else return error.BadMouse;
+            return;
+        }
         return error.UnknownDirective;
+    }
+
+    /// "pin <workspace>[-<workspace>] main|other"
+    fn load_pin(config: *Config, rest: []const u8) LineError!void {
+        const space = std.mem.indexOfAny(u8, rest, " \t") orelse return error.BadPin;
+        const range = rest[0..space];
+        const side = command.trim(rest[space..]);
+        const pin: Pin = if (std.mem.eql(u8, side, "main"))
+            .main
+        else if (std.mem.eql(u8, side, "other"))
+            .other
+        else
+            return error.BadPin;
+        const dash = std.mem.indexOfScalar(u8, range, '-');
+        const first = stdx.parse_int(if (dash) |d| range[0..d] else range) orelse return error.BadPin;
+        const last = if (dash) |d| stdx.parse_int(range[d + 1 ..]) orelse return error.BadPin else first;
+        if (first < 1 or last < first or last > pins_max) return error.BadPin;
+        var workspace = first;
+        while (workspace <= last) : (workspace += 1) config.pins[@intCast(workspace - 1)] = pin;
     }
 
     fn load_gap(config: *Config, rest: []const u8) LineError!void {

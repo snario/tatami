@@ -31,7 +31,7 @@ struct BarConfig {
     var batteryColor: NSColor? = nil      // foreground when unset
     var clockColor: NSColor? = nil        // foreground when unset
     var logoColor: NSColor? = nil         // accent when unset
-    var fontSize: CGFloat = 12.5
+    var fontSize: CGFloat = 13
     var design: FontDesign = .system
     var logo = ""
     var clockFormat = "EEE d MMM  HH:mm"
@@ -40,6 +40,12 @@ struct BarConfig {
     var hoverReveal = true
     var tray: [String] = []
     var tatami = ""
+    var workspaces = 0                    // always show 1...n; 0 shows only those in use
+    var focusFollowsMouse = false         // focus the window under the pointer once it rests
+    var appNames = true                   // name each workspace after its apps
+    var native = true                     // style native: menu-bar material, no outlines
+    var material: NSVisualEffectView.Material = .headerView
+    var leftOnly = true                   // span left: cover only left of the notch, keep the real menu-bar extras
 
     func font(_ weight: NSFont.Weight) -> NSFont {
         let base = NSFont.systemFont(ofSize: fontSize, weight: weight)
@@ -117,12 +123,30 @@ struct BarConfig {
         case "logo": logo = v
         case "clock": clockFormat = v
         case "battery": return bool { battery = $0 }
+        case "material":
+            let m: [String: NSVisualEffectView.Material] = ["menu": .menu, "titlebar": .titlebar, "header": .headerView,
+                "hud": .hudWindow, "under": .underWindowBackground, "sidebar": .sidebar, "popover": .popover,
+                "window": .windowBackground, "sheet": .sheet, "tooltip": .toolTip, "content": .contentBackground,
+                "fullscreen": .fullScreenUI, "selection": .selection]
+            guard let x = m[v] else { return "material is one of " + m.keys.sorted().joined(separator: ", ") }
+            material = x; return nil
+        case "span":
+            guard v == "left" || v == "full" else { return "span is left or full" }
+            leftOnly = v == "left"; return nil
+        case "style":
+            guard v == "native" || v == "classic" else { return "style is native or classic" }
+            native = v == "native"; return nil
         case "title": return bool { title = $0 }
         case "hover-reveal": return bool { hoverReveal = $0 }
         case "tray":
             guard !v.isEmpty, !v.contains(" ") else { return "tray: expected one bundle identifier, tailscale or sound, got '\(v)'" }
             tray.append(v)
         case "tatami": tatami = (v as NSString).expandingTildeInPath
+        case "workspaces":
+            guard let n = Int(v), n >= 0, n <= 32 else { return "workspaces: expected a number from 0 to 32, got '\(v)'" }
+            workspaces = n
+        case "focus-follows-mouse": return bool { focusFollowsMouse = $0 }
+        case "app-names": return bool { appNames = $0 }
         default: return "unknown key '\(key)'"
         }
         return nil
@@ -131,7 +155,24 @@ struct BarConfig {
 
 // MARK: Drawing
 
-struct Workspace { let index: Int; let focused: Bool; let label: String }
+struct Workspace {
+    let index: Int; let focused: Bool; let label: String; var windows: Int = 1
+    var icons: [String] = []                // bundle ids of the apps on it, drawn as icons
+}
+
+// An NSMenuItem that runs a closure.
+final class MenuAction: NSObject {
+    let run: () -> Void
+    init(_ run: @escaping () -> Void) { self.run = run }
+    @objc func fire() { run() }
+    static func item(_ title: String, _ run: @escaping () -> Void) -> NSMenuItem {
+        let action = MenuAction(run)
+        let item = NSMenuItem(title: title, action: #selector(MenuAction.fire), keyEquivalent: "")
+        item.target = action
+        item.representedObject = action     // the menu item keeps its action alive
+        return item
+    }
+}
 // A menu-bar app shown in the bar: its icon, an optional status dot and text.
 struct TrayItem { let id: String; let icon: NSImage; let dot: NSColor?; let text: String }
 
@@ -141,6 +182,7 @@ final class BarView: NSView {
     var title = ""
     var status = ""
     var battery = ""
+    var batteryLevel = -1, batteryCharging = false
     var leftLimit: CGFloat = 800
     var boxes: [(NSRect, Int)] = []
     var tray: [TrayItem] = []
@@ -148,6 +190,33 @@ final class BarView: NSView {
     var onPick: ((Int) -> Void)?
     var onHover: ((Bool) -> Void)?
     var onTray: ((String) -> Void)?
+    var onMenu: ((Int, NSView, NSRect) -> Void)?
+    // The workspace under the pointer; its title scrolls when it does not fit.
+    var hovered: Int?
+    var marqueeStart = Date()
+    var marqueeTimer: Timer?
+    var truncated: Set<Int> = []
+    static var iconCache: [String: NSImage] = [:]
+    static func appIcon(_ bundle: String) -> NSImage? {
+        if let i = iconCache[bundle] { return i }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) else { return nil }
+        let i = NSWorkspace.shared.icon(forFile: url.path)
+        iconCache[bundle] = i
+        return i
+    }
+    func hover(_ n: Int?) {
+        guard n != hovered else { return }
+        hovered = n
+        marqueeStart = Date()
+        marqueeTimer?.invalidate(); marqueeTimer = nil
+        if n != nil {
+            marqueeTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 40, repeats: true) { [weak self] _ in
+                guard let self, let h = self.hovered, self.truncated.contains(h) else { return }
+                self.needsDisplay = true
+            }
+        }
+        needsDisplay = true
+    }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -168,11 +237,19 @@ final class BarView: NSView {
         return trayRects.first { $0.0.insetBy(dx: -4, dy: -6).contains(p) }?.1
     }
     func outside(_ event: NSEvent) -> Bool { overBox(event) == nil && overTray(event) == nil }
-    override func mouseEntered(with event: NSEvent) { onHover?(outside(event)) }
-    override func mouseMoved(with event: NSEvent) { onHover?(outside(event)) }
-    override func mouseExited(with event: NSEvent) { onHover?(false) }
+    override func mouseEntered(with event: NSEvent) { hover(overBox(event)); onHover?(outside(event)) }
+    override func mouseMoved(with event: NSEvent) { hover(overBox(event)); onHover?(outside(event)) }
+    override func mouseExited(with event: NSEvent) { hover(nil); onHover?(false) }
     override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control), let n = overBox(event) { return openMenu(n) }
         if let n = overBox(event) { onPick?(n) } else if let id = overTray(event) { onTray?(id) }
+    }
+    override func rightMouseDown(with event: NSEvent) {
+        if let n = overBox(event) { openMenu(n) }
+    }
+    func openMenu(_ n: Int) {
+        guard let r = boxes.first(where: { $0.1 == n })?.0 else { return }
+        onMenu?(n, self, r)
     }
 
     func midY(_ h: CGFloat) -> CGFloat { ((bounds.height - h) / 2).rounded() }
@@ -194,11 +271,14 @@ final class BarView: NSView {
     }
 
     override func draw(_ dirty: NSRect) {
-        let bold = cfg.font(.bold), text = cfg.font(.medium)
-        cfg.background.setFill()
-        bounds.fill()
-        cfg.hairline.setFill()
-        NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+        let native = cfg.native
+        let bold = cfg.font(native ? .semibold : .bold), text = cfg.font(native ? .regular : .medium)
+        if !native {
+            cfg.background.setFill()
+            bounds.fill()
+            cfg.hairline.setFill()
+            NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+        }
         boxes = []
         let bh: CGFloat = min(bounds.height - 10, 22)
         let by = midY(bh)
@@ -209,24 +289,82 @@ final class BarView: NSView {
             logo.draw(at: NSPoint(x: x, y: midY(ls.height)))
             x += ls.width + 12
         }
+        truncated = []
+        let maxLabel: CGFloat = 140, iconSide: CGFloat = 15
         for w in workspaces {
-            let name = w.label.isEmpty ? "\(w.index)" : "\(w.index):\(w.label)"
-            let s = NSAttributedString(string: name, attributes: [
-                .font: bold, .foregroundColor: w.focused ? cfg.accentText : cfg.foreground])
-            let size = s.size()
-            let rect = NSRect(x: x, y: by, width: max(bh + 4, (size.width + 16).rounded()), height: bh)
-            let pill = NSBezierPath(roundedRect: rect.insetBy(dx: 0.75, dy: 0.75), xRadius: 7, yRadius: 7)
-            if w.focused {
-                cfg.accent.setFill()
-                pill.fill()
+            let ink = native ? (w.windows == 0 && !w.focused ? NSColor.secondaryLabelColor : cfg.foreground)
+                : w.focused ? cfg.accentText : (w.windows == 0 ? cfg.muted : cfg.foreground)
+            let num = NSAttributedString(string: "\(w.index)", attributes: [.font: bold, .foregroundColor: native && w.focused ? NSColor.white : ink])
+            let label = NSAttributedString(string: w.label, attributes: [.font: text, .foregroundColor: ink])
+            let ns = num.size(), ls = label.size()
+            let icons = w.icons.compactMap { BarView.appIcon($0) }
+            let iconsW = icons.isEmpty ? 0 : CGFloat(icons.count) * iconSide + CGFloat(icons.count - 1) * 3
+            let labelW = w.label.isEmpty ? 0 : min(ls.width.rounded(.up), maxLabel)
+            // Native: [ N | icon title ], the number set off by a hairline.
+            let first: CGFloat = native ? 15 : 6
+            var inner = ns.width
+            if iconsW > 0 { inner += first + iconsW }
+            if labelW > 0 { inner += (iconsW > 0 ? 5 : first) + labelW }
+            let rect = NSRect(x: x, y: by, width: max(bh + 4, (inner + (native ? 18 : 16)).rounded()), height: bh)
+            if native {
+                // Two tones: the number in a light cap on the left, the app side a subtle box.
+                // The shown workspace and the hovered one are brighter.
+                let a: CGFloat = w.focused ? 0.15 : hovered == w.index ? 0.08 : w.windows == 0 ? 0.03 : 0.045
+                let shape = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
+                NSColor.labelColor.withAlphaComponent(a).setFill()
+                shape.fill()
+                let split = iconsW > 0 || labelW > 0 ? (rect.midX - inner / 2).rounded() + ns.width + 7 : rect.maxX
+                NSGraphicsContext.saveGraphicsState()
+                shape.addClip()
+                (w.focused ? cfg.accent : NSColor.labelColor.withAlphaComponent(w.windows == 0 ? 0.06 : 0.09)).setFill()
+                NSRect(x: rect.minX, y: rect.minY, width: split - rect.minX, height: rect.height).fill()
+                NSGraphicsContext.restoreGraphicsState()
             } else {
-                cfg.muted.setStroke()
-                pill.lineWidth = 1.5
-                pill.stroke()
+                let pill = NSBezierPath(roundedRect: rect.insetBy(dx: 0.75, dy: 0.75), xRadius: 7, yRadius: 7)
+                if w.focused {
+                    cfg.accent.setFill()
+                    pill.fill()
+                } else {
+                    cfg.muted.setStroke()
+                    pill.lineWidth = 1.5
+                    pill.stroke()
+                }
             }
-            s.draw(at: NSPoint(x: (rect.midX - size.width / 2).rounded(), y: (rect.midY - size.height / 2).rounded()))
+            var cx = (rect.midX - inner / 2).rounded()
+            num.draw(at: NSPoint(x: cx, y: (rect.midY - ns.height / 2).rounded()))
+            cx += ns.width
+            if iconsW > 0 {
+                cx += first
+                for icon in icons {
+                    icon.draw(in: NSRect(x: cx, y: (rect.midY - iconSide / 2).rounded(), width: iconSide, height: iconSide))
+                    cx += iconSide + 3
+                }
+                cx -= 3
+            }
+            if labelW > 0 {
+                cx += iconsW > 0 ? 5 : first
+                let ly = (rect.midY - ls.height / 2).rounded()
+                let box = NSRect(x: cx, y: ly, width: labelW, height: ls.height)
+                if ls.width > maxLabel { truncated.insert(w.index) }
+                if ls.width > maxLabel && hovered == w.index {
+                    // Marquee: rest a moment, then scroll the whole title past and round again.
+                    let gap: CGFloat = 32, cycle = ls.width + gap
+                    let t = Date().timeIntervalSince(marqueeStart) - 0.5
+                    let off = t <= 0 ? 0 : CGFloat(t * 40).truncatingRemainder(dividingBy: cycle)
+                    NSGraphicsContext.saveGraphicsState()
+                    NSBezierPath(rect: box).addClip()
+                    label.draw(at: NSPoint(x: cx - off, y: ly))
+                    label.draw(at: NSPoint(x: cx - off + cycle, y: ly))
+                    NSGraphicsContext.restoreGraphicsState()
+                } else {
+                    let para = NSMutableParagraphStyle()
+                    para.lineBreakMode = .byTruncatingTail
+                    NSAttributedString(string: w.label, attributes: [.font: text, .foregroundColor: ink, .paragraphStyle: para])
+                        .draw(with: box, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+                }
+            }
             boxes.append((rect, w.index))
-            x = rect.maxX + 5
+            x = rect.maxX + (native ? 4 : 5)
         }
         x += 12
         if cfg.title {
@@ -241,12 +379,28 @@ final class BarView: NSView {
                        options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
             }
         }
+        trayRects = []
+        if cfg.leftOnly { return }          // the real menu bar's extras, battery and clock show on the right
         let r = NSMutableAttributedString()
         if cfg.battery && !battery.isEmpty {
-            r.append(NSAttributedString(string: battery, attributes: [.font: text, .foregroundColor: cfg.batteryColor ?? cfg.foreground]))
-            if !status.isEmpty { r.append(NSAttributedString(string: "   ·   ", attributes: [.font: text, .foregroundColor: cfg.muted])) }
+            let ink = cfg.batteryColor ?? cfg.foreground
+            r.append(NSAttributedString(string: battery + " ", attributes: [.font: text, .foregroundColor: ink]))
+            // The macOS battery glyph: fill by level, a bolt inside while charging.
+            let l = batteryLevel
+            let name = batteryCharging ? "battery.100percent.bolt"
+                : l >= 88 ? "battery.100percent" : l >= 63 ? "battery.75percent" : l >= 38 ? "battery.50percent"
+                : l >= 13 ? "battery.25percent" : "battery.0percent"
+            let conf = NSImage.SymbolConfiguration(pointSize: text.pointSize + 2, weight: .regular)
+                .applying(NSImage.SymbolConfiguration(paletteColors: [ink, l < 13 && !batteryCharging ? .systemRed : ink]))
+            if let img = NSImage(systemSymbolName: name, accessibilityDescription: "battery")?.withSymbolConfiguration(conf) {
+                let a = NSTextAttachment()
+                a.image = img
+                a.bounds = NSRect(x: 0, y: (text.capHeight - img.size.height) / 2, width: img.size.width, height: img.size.height)
+                r.append(NSAttributedString(attachment: a))
+            }
+            if !status.isEmpty { r.append(NSAttributedString(string: native ? "     " : "   ·   ", attributes: [.font: text, .foregroundColor: cfg.muted])) }
         }
-        r.append(NSAttributedString(string: status, attributes: [.font: bold, .foregroundColor: cfg.clockColor ?? cfg.foreground]))
+        r.append(NSAttributedString(string: status, attributes: [.font: native ? text : bold, .foregroundColor: cfg.clockColor ?? cfg.foreground]))
         let rs = r.size()
         r.draw(at: NSPoint(x: bounds.width - rs.width - 12, y: midY(rs.height)))
         trayRects = []
@@ -606,8 +760,18 @@ final class VolumeSlider: NSView {
 final class Bar: NSObject, NSApplicationDelegate {
     var cfg = BarConfig()
     var tatami = ""
-    var panel: NSPanel!
-    var view: BarView!
+    // One bar per screen. views[0] is on the main screen; monitors[i] is the tatami
+    // monitor index that views[i] sits on (0 until the first fetch matches them).
+    var panels: [NSPanel] = []
+    var views: [BarView] = []
+    var monitors: [Int] = []
+    var focusedMonitor = 0
+    // "pin" lines of tatami.conf: workspace -> "main" or "other", read with the bar's own config.
+    var pins: [Int: String] = [:]
+    var focusedWindow = 0
+    var lastSnapshot: Snapshot?
+    var mouseTimer: Timer?
+    var mouseMonitor: Any?
     let tray = Tray()
     var pending = false
     var hoverHidden = false
@@ -625,35 +789,171 @@ final class Bar: NSObject, NSApplicationDelegate {
                           (CommandLine.arguments[0] as NSString).deletingLastPathComponent + "/tatami",
                           "/opt/homebrew/bin/tatami", "/usr/local/bin/tatami"]
         tatami = candidates.first { !$0.isEmpty && FileManager.default.isExecutableFile(atPath: $0) } ?? candidates[1]
-        view?.cfg = cfg
-        view?.needsDisplay = true
+        pins = Bar.readPins()
+        mouseFollow()
+        for v in views { v.cfg = cfg; v.needsDisplay = true }
+    }
+
+    static func readPins() -> [Int: String] {
+        var pins: [Int: String] = [:]
+        let path = NSHomeDirectory() + "/.config/tatami/tatami.conf"
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return pins }
+        for raw in text.components(separatedBy: "\n") {
+            let words = raw.trimmingCharacters(in: .whitespaces).split(separator: " ").map(String.init)
+            guard words.count == 3, words[0] == "pin", words[2] == "main" || words[2] == "other" else { continue }
+            let ends = words[1].split(separator: "-").compactMap { Int($0) }
+            guard let first = ends.first, let last = ends.last, first <= last else { continue }
+            for n in first...last { pins[n] = words[2] }
+        }
+        return pins
+    }
+
+    // MARK: Focus follows mouse
+
+    func mouseFollow() {
+        if let m = mouseMonitor { NSEvent.removeMonitor(m); mouseMonitor = nil }
+        guard cfg.focusFollowsMouse else { return }
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { _ in
+            self.mouseTimer?.invalidate()
+            self.mouseTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: false) { _ in self.focusUnderMouse() }
+        }
+    }
+
+    func focusUnderMouse() {
+        guard NSEvent.pressedMouseButtons == 0, let primary = NSScreen.screens.first else { return }
+        let m = NSEvent.mouseLocation
+        // Over a bar: leave focus alone.
+        if panels.contains(where: { $0.alphaValue > 0 && NSMouseInRect(m, $0.frame, false) }) { return }
+        let point = CGPoint(x: m.x, y: primary.frame.maxY - m.y)
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return }
+        for w in list {
+            guard (w[kCGWindowLayer as String] as? Int) == 0,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat],
+                  CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0).contains(point)
+            else { continue }
+            // The frontmost window under the pointer: focus it if tatami manages it.
+            guard let id = w[kCGWindowNumber as String] as? Int, id != focusedWindow, known[id] != nil else { return }
+            focusedWindow = id
+            DispatchQueue.global().async { _ = self.ask("focus \(id)") }
+            return
+        }
+    }
+
+    // MARK: Workspace menu
+
+    func monitorName(_ index: Int, _ s: Snapshot) -> String {
+        let screens = NSScreen.screens
+        for (i, screen) in screens.enumerated() where monitor(for: screen, in: s.monitors)?.index == index {
+            return i == 0 ? "\(screen.localizedName) (main)" : screen.localizedName
+        }
+        return "Monitor \(index)"
+    }
+
+    func showMenu(_ n: Int, in view: NSView, at rect: NSRect) {
+        let s = lastSnapshot
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let have = s?.windowsOn[n] ?? []
+        menu.addItem(MenuAction.item("Jump to \(n)") { self.run(["workspace \(n)"]) })
+        menu.addItem(.separator())
+        // Collapse into: every window of n goes to another workspace.
+        let into = NSMenuItem(title: "Collapse into", action: nil, keyEquivalent: "")
+        let intoMenu = NSMenu()
+        for m in 1...max(9, cfg.workspaces) where m != n {
+            intoMenu.addItem(MenuAction.item("Workspace \(m)") { self.moveAll(have, to: m) })
+        }
+        into.submenu = intoMenu
+        into.isEnabled = !have.isEmpty
+        menu.addItem(into)
+        // Move to monitor: the workspace goes over with its number and its windows.
+        let toMon = NSMenuItem(title: "Move to monitor", action: nil, keyEquivalent: "")
+        let monMenu = NSMenu()
+        let here = s?.monitorOf[n]
+        for mon in s?.monitors ?? [] where mon.index != here {
+            monMenu.addItem(MenuAction.item(monitorName(mon.index, s!)) {
+                self.run(["move-workspace \(mon.index) \(n)"])
+            })
+        }
+        toMon.submenu = monMenu
+        toMon.isEnabled = monMenu.numberOfItems > 0
+        menu.addItem(toMon)
+        menu.addItem(.separator())
+        let stack = (s?.accordion.contains(n) ?? false) ? "Unstack windows" : "Stack windows"
+        let stackItem = MenuAction.item(stack) { self.run(["workspace \(n)", "toggle accordion"]) }
+        stackItem.isEnabled = !have.isEmpty
+        menu.addItem(stackItem)
+        let balance = MenuAction.item("Balance windows") { self.run(["workspace \(n)", "balance"]) }
+        balance.isEnabled = !have.isEmpty
+        menu.addItem(balance)
+        menu.popUp(positioning: nil, at: NSPoint(x: rect.minX, y: rect.minY - 4), in: view)
+    }
+
+    func run(_ commands: [String]) {
+        DispatchQueue.global().async {
+            for c in commands { _ = self.ask(c) }
+            self.schedule()
+        }
+    }
+
+    // tatami sends only the focused window, so each one is focused and sent in turn;
+    // the target workspace shows at the end.
+    func moveAll(_ ids: [Int], to target: Int) {
+        var commands: [String] = []
+        for id in ids { commands += ["focus \(id)", "send \(target)"] }
+        commands.append("workspace \(target)")
+        run(commands)
+    }
+
+    func addPanel() {
+        let v = BarView()
+        v.cfg = cfg
+        let p = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                        backing: .buffered, defer: false)
+        p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
+        p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        p.hasShadow = false
+        p.hidesOnDeactivate = false
+        p.isMovable = false
+        if cfg.native {
+            // The menu bar's own translucent material over the wallpaper.
+            let fx = NSVisualEffectView()
+            fx.material = cfg.material
+            fx.blendingMode = .behindWindow
+            fx.state = .active
+            v.autoresizingMask = [.width, .height]
+            fx.addSubview(v)
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.contentView = fx
+        } else {
+            p.isOpaque = true
+            p.contentView = v
+        }
+        v.onPick = { n in self.show(n); DispatchQueue.global().async { _ = self.ask("workspace \(n)") } }
+        v.onHover = { outside in self.hover(outside) }
+        v.onTray = { [weak v] id in if let v = v { self.pressTray(id, in: v) } }
+        v.onMenu = { n, view, rect in self.showMenu(n, in: view, at: rect) }
+        panels.append(p)
+        views.append(v)
+        monitors.append(0)
+    }
+
+    func redraw(display: Bool = false) {
+        for v in views { if display { v.display() } else { v.needsDisplay = true } }
     }
 
     func applicationDidFinishLaunching(_ note: Notification) {
-        view = BarView()
         loadConfig()
-        panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
-                        backing: .buffered, defer: false)
-        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
-        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-        panel.isOpaque = true
-        panel.hasShadow = false
-        panel.hidesOnDeactivate = false
-        panel.isMovable = false
-        panel.contentView = view
-        view.onPick = { n in self.show(n); DispatchQueue.global().async { _ = self.ask("workspace \(n)") } }
-        view.onHover = { outside in self.hover(outside) }
-        view.onTray = { id in self.pressTray(id) }
         layout()
-        panel.orderFrontRegardless()
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
-                                               object: nil, queue: .main) { _ in self.layout() }
+                                               object: nil, queue: .main) { _ in self.layout(); self.updateStatus(); self.updateTray(); self.refresh() }
         // Light and dark mode: the default colours are the system's dynamic ones.
         DistributedNotificationCenter.default().addObserver(forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
-                                                            object: nil, queue: .main) { _ in self.view.needsDisplay = true }
+                                                            object: nil, queue: .main) { _ in self.redraw() }
         signal(SIGHUP, SIG_IGN)
         hup = DispatchSource.makeSignalSource(signal: SIGHUP, queue: .main)
-        hup?.setEventHandler { self.loadConfig(); self.updateStatus(); self.updateTray(); self.refresh() }
+        hup?.setEventHandler { self.loadConfig(); self.layout(); self.updateStatus(); self.updateTray(); self.refresh() }
         hup?.resume()
         Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { _ in self.tick() }
         Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in self.updateStatus() }
@@ -667,20 +967,34 @@ final class Bar: NSObject, NSApplicationDelegate {
     }
 
     func layout() {
-        guard let s = NSScreen.screens.first else { return }
-        var h = s.frame.maxY - s.visibleFrame.maxY
-        if h < 20 { h = 32 }
-        barHeight = h
-        screenTop = s.frame.maxY
-        panel.setFrame(NSRect(x: s.frame.minX, y: s.frame.maxY - h, width: s.frame.width, height: h), display: true)
-        view.leftLimit = s.auxiliaryTopLeftArea?.width ?? s.frame.width * 0.5
-        view.needsDisplay = true
+        let screens = NSScreen.screens
+        while views.count < screens.count { addPanel() }
+        while views.count > screens.count {
+            panels.removeLast().orderOut(nil)
+            views.removeLast()
+            monitors.removeLast()
+        }
+        for (i, s) in screens.enumerated() {
+            var h = s.frame.maxY - s.visibleFrame.maxY
+            if h < 20 { h = 32 }
+            if i == 0 { barHeight = h; screenTop = s.frame.maxY }
+            let left = s.auxiliaryTopLeftArea?.width ?? s.frame.width * 0.5
+            let w = cfg.leftOnly ? left : s.frame.width
+            panels[i].setFrame(NSRect(x: s.frame.minX, y: s.frame.maxY - h, width: w, height: h), display: true)
+            views[i].leftLimit = left
+            (panels[i].contentView as? NSVisualEffectView)?.material = cfg.material
+            views[i].needsDisplay = true
+            panels[i].orderFrontRegardless()
+        }
+        apply()
     }
 
     func apply() {
         let hide = hoverHidden || fullscreenHidden
-        panel.alphaValue = hide ? 0 : 1
-        panel.ignoresMouseEvents = hide
+        for p in panels {
+            p.alphaValue = hide ? 0 : 1
+            p.ignoresMouseEvents = hide
+        }
     }
 
     func hover(_ outside: Bool) {
@@ -696,7 +1010,10 @@ final class Bar: NSObject, NSApplicationDelegate {
 
     func tick() {
         guard hoverHidden else { return }
-        if NSEvent.mouseLocation.y < screenTop - barHeight - 6 {
+        let m = NSEvent.mouseLocation
+        let s = NSScreen.screens.first { NSMouseInRect(m, $0.frame, false) } ?? NSScreen.screens.first
+        let top = s?.frame.maxY ?? screenTop
+        if m.y < top - barHeight - 6 {
             hoverHidden = false
             apply()
         }
@@ -709,15 +1026,15 @@ final class Bar: NSObject, NSApplicationDelegate {
             for id in cfg.tray { if let p = self.tray.plugins[id] { found[id] = p.state(cfg) } }
             let states = found
             DispatchQueue.main.async {
-                self.view.tray = cfg.tray.map { id in
+                let items = cfg.tray.map { id in
                     TrayItem(id: id, icon: self.tray.icon(id), dot: states[id]?.0 ?? nil, text: states[id]?.1 ?? "")
                 }
-                self.view.needsDisplay = true
+                for v in self.views { v.tray = items; v.needsDisplay = true }
             }
         }
     }
 
-    func pressTray(_ id: String) {
+    func pressTray(_ id: String, in view: BarView) {
         if let p = tray.plugins[id] {
             if let r = view.trayRects.first(where: { $0.1 == id })?.0 { p.menu(in: view, at: r) { self.updateTray() } }
             return
@@ -725,6 +1042,7 @@ final class Bar: NSObject, NSApplicationDelegate {
         tray.pressReal(id) { self.updateTray() }
     }
 
+    var lastBattery = (-1, false)
     func battery() -> String {
         guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return "" }
@@ -732,7 +1050,8 @@ final class Bar: NSObject, NSApplicationDelegate {
             guard let d = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
                   let cap = d[kIOPSCurrentCapacityKey] as? Int else { continue }
             let charging = d[kIOPSIsChargingKey] as? Bool ?? false
-            return "\(charging ? "⚡︎ " : "")\(cap)%"
+            lastBattery = (cap, charging || (d[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue && cap >= 100))
+            return "\(cap)%"
         }
         return ""
     }
@@ -740,9 +1059,12 @@ final class Bar: NSObject, NSApplicationDelegate {
     func updateStatus() {
         let f = DateFormatter()
         f.dateFormat = cfg.clockFormat
-        view.battery = battery()
-        view.status = cfg.clockFormat.isEmpty ? "" : f.string(from: Date())
-        view.needsDisplay = true
+        let b = battery()
+        let status = cfg.clockFormat.isEmpty ? "" : f.string(from: Date())
+        for v in views {
+            v.battery = b; v.batteryLevel = lastBattery.0; v.batteryCharging = lastBattery.1
+            v.status = status; v.needsDisplay = true
+        }
     }
 
     // tatami's control socket, the one "tatami <command>" uses: the request goes out, the
@@ -854,10 +1176,10 @@ final class Bar: NSObject, NSApplicationDelegate {
             if let n = event["workspace"] as? Int { show(n) }
         case "focus_changed":
             guard let id = event["window"] as? Int, let w = known[id] else { return }
-            view.title = w.title
+            for (i, v) in views.enumerated() where monitors[i] == focusedMonitor || monitors[i] == 0 { v.title = w.title }
             fullscreenHidden = w.fullscreen
             apply()
-            view.display()
+            redraw(display: true)
         case "view_changed":
             // A window going into or out of fullscreen, among others: ask at once
             // rather than at the next poll, so the bar is not drawn over a fullscreen video.
@@ -867,55 +1189,136 @@ final class Bar: NSObject, NSApplicationDelegate {
         }
     }
 
+    // The workspace now shows on the monitor in use: mark it on that monitor's bar at once.
     func show(_ n: Int) {
-        var list = view.workspaces.map { Workspace(index: $0.index, focused: $0.index == n, label: $0.label) }
-        if !list.contains(where: { $0.index == n }) {
-            list.append(Workspace(index: n, focused: true, label: ""))
-            list.sort { $0.index < $1.index }
+        for (i, v) in views.enumerated() where monitors[i] == focusedMonitor || monitors[i] == 0 {
+            var list = v.workspaces.map { Workspace(index: $0.index, focused: $0.index == n, label: $0.label) }
+            if !list.contains(where: { $0.index == n }) {
+                list.append(Workspace(index: n, focused: true, label: ""))
+                list.sort { $0.index < $1.index }
+            }
+            v.workspaces = list
+            v.display()
         }
-        view.workspaces = list
-        view.display()
     }
 
-    struct Shown { var title: String; var fullscreen: Bool }
-    struct Snapshot { var workspaces: [Workspace]; var title: String; var fullscreen: Bool; var windows: [Int: Shown] }
+    struct Shown {
+        var title: String; var fullscreen: Bool; var app: String = ""
+        var raw = ""; var bundle = ""; var small = false   // small: a helper window like Granola's nub
+    }
+    struct Monitor { var index: Int; var x: Int; var w: Int; var workspace: Int; var focused: Bool }
+    struct Snapshot {
+        var workspaces: [Workspace]; var title: String; var fullscreen: Bool; var windows: [Int: Shown]
+        var monitors: [Monitor]; var windowsOn: [Int: [Int]] = [:]; var accordion: Set<Int> = []; var focused = 0
+        var monitorOf: [Int: Int] = [:]
+    }
+
+    // The icons of a workspace's apps, and the title of its window (the focused one if it
+    // is there) when they are all one app. Tiny helper windows don't count.
+    func appLabel(_ workspace: Int, _ s: Snapshot) -> (String, [String]) {
+        guard cfg.appNames else { return ("", []) }
+        let ids = (s.windowsOn[workspace] ?? []).filter { !(s.windows[$0]?.small ?? true) }
+        var bundles: [String] = []
+        for id in ids { if let b = s.windows[id]?.bundle, !b.isEmpty, !bundles.contains(b) { bundles.append(b) } }
+        if bundles.count > 1 { return ("", Array(bundles.prefix(5))) }
+        guard let id = ids.contains(s.focused) ? s.focused : ids.first, let w = s.windows[id] else { return ("", bundles) }
+        return (w.raw.isEmpty ? w.app : w.raw, bundles)
+    }
+
+    // tatami's frames are top-left based and AppKit's bottom-left, but the left edge and
+    // the width of a display are the same in both, which is enough to tell them apart.
+    func monitor(for screen: NSScreen, in list: [Monitor]) -> Monitor? {
+        let x = Int(screen.frame.minX), w = Int(screen.frame.width)
+        return list.min { abs($0.x - x) + abs($0.w - w) < abs($1.x - x) + abs($1.w - w) }
+    }
     var known: [Int: Shown] = [:]
 
     func fetch() -> Snapshot? {
         guard let ws = json("query workspaces --json")?["workspaces"] as? [[String: Any]] else { return nil }
         let workspaces = ws.map {
             Workspace(index: $0["index"] as? Int ?? 0, focused: $0["focused"] as? Bool ?? false,
-                      label: $0["label"] as? String ?? "")
+                      label: $0["label"] as? String ?? "", windows: $0["windows"] as? Int ?? 0)
         }.sorted { $0.index < $1.index }
+        var monitorOf: [Int: Int] = [:]
+        for w in ws { if let i = w["index"] as? Int, let m = w["monitor"] as? Int { monitorOf[i] = m } }
+        var accordion: Set<Int> = []
+        for w in ws where w["accordion"] as? Bool ?? false { if let i = w["index"] as? Int { accordion.insert(i) } }
+        var windowsOn: [Int: [Int]] = [:]
+        var focusedId = 0
         var title = ""
         var fullscreen = false
         var shown: [Int: Shown] = [:]
         for w in json("query windows --json")?["windows"] as? [[String: Any]] ?? [] {
             let app = w["app"] as? String ?? ""
             let t = w["title"] as? String ?? ""
-            let one = Shown(title: t.isEmpty ? app : (t.contains(app) ? t : "\(app) — \(t)"),
+            var one = Shown(title: t.isEmpty ? app : (t.contains(app) ? t : "\(app) — \(t)"),
                             fullscreen: w["fullscreen"] as? Bool ?? false)
-            if let id = w["id"] as? Int { shown[id] = one }
+            one.app = app
+            one.raw = t
+            one.bundle = w["bundle"] as? String ?? ""
+            let f = w["frame"] as? [String: Any] ?? [:]
+            one.small = (f["w"] as? Int ?? 0) < 120 || (f["h"] as? Int ?? 0) < 120 || (w["minimized"] as? Bool ?? false)
+            if let id = w["id"] as? Int {
+                shown[id] = one
+                if let ws = w["workspace"] as? Int { windowsOn[ws, default: []].append(id) }
+                if w["focused"] as? Bool ?? false { focusedId = id }
+            }
             if w["focused"] as? Bool ?? false { title = one.title; fullscreen = one.fullscreen }
         }
-        return Snapshot(workspaces: workspaces, title: title, fullscreen: fullscreen, windows: shown)
+        var monitors: [Monitor] = []
+        for m in json("query monitors --json")?["monitors"] as? [[String: Any]] ?? [] {
+            let f = m["frame"] as? [String: Any] ?? [:]
+            monitors.append(Monitor(index: m["index"] as? Int ?? 0, x: f["x"] as? Int ?? 0, w: f["w"] as? Int ?? 0,
+                                    workspace: m["workspace"] as? Int ?? 0, focused: m["focused"] as? Bool ?? false))
+        }
+        return Snapshot(workspaces: workspaces, title: title, fullscreen: fullscreen, windows: shown,
+                        monitors: monitors, windowsOn: windowsOn, accordion: accordion, focused: focusedId,
+                        monitorOf: monitorOf)
     }
 
     func render(_ snapshot: Snapshot?) {
         guard let s = snapshot else {
-            view.workspaces = []
-            view.title = "tatami is not running"
+            for v in views { v.workspaces = []; v.title = "tatami is not running" }
             fullscreenHidden = false
             apply()
-            view.needsDisplay = true
+            redraw()
             return
         }
         known = s.windows
-        view.workspaces = s.workspaces
-        view.title = s.title
+        lastSnapshot = s
+        focusedWindow = s.focused
+        focusedMonitor = s.monitors.first { $0.focused }?.index ?? 0
+        let screens = NSScreen.screens
+        for (i, v) in views.enumerated() {
+            // Each bar fills in the workspace its own display shows; the focused window's
+            // title goes on the bar of the display in use.
+            let m = i < screens.count ? monitor(for: screens[i], in: s.monitors) : nil
+            monitors[i] = m?.index ?? 0
+            var list = s.workspaces.map { ws -> Workspace in
+                let (title, icons) = appLabel(ws.index, s)
+                return Workspace(index: ws.index, focused: m != nil ? ws.index == m!.workspace : ws.focused,
+                                 label: ws.label.isEmpty ? title : ws.label, windows: ws.windows, icons: icons)
+            }
+            for n in stride(from: 1, through: cfg.workspaces, by: 1) where !list.contains(where: { $0.index == n }) {
+                list.append(Workspace(index: n, focused: false, label: "", windows: 0))
+            }
+            // With more than one display, a bar lists the workspaces of its own display:
+            // pinned ones by their pin (main is the first screen), the rest where tatami has them.
+            if screens.count > 1, let mon = m {
+                let side = i == 0 ? "main" : "other"
+                list = list.filter { w in
+                    // Where tatami has it (a moved workspace too), else where its pin says.
+                    if let where_ = s.monitorOf[w.index] { return where_ == mon.index }
+                    if let pin = pins[w.index] { return pin == side }
+                    return false
+                }
+            }
+            v.workspaces = list.sorted { $0.index < $1.index }
+            v.title = (m == nil || m!.focused) ? s.title : ""
+        }
         fullscreenHidden = s.fullscreen
         apply()
-        view.display()
+        redraw(display: true)
     }
 }
 

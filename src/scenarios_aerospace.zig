@@ -1332,3 +1332,89 @@ test "commands while every display sleeps do nothing, and queries still answer" 
     try expect_frame(right_half, b);
     try testing.expectEqual(b, engine.focused_window);
 }
+
+test "pinned workspaces live on their display, and all of them on one display alone" {
+    const os = boot("pin 1-4 other\npin 5-9 main\nmouse-follows-focus off");
+    os.monitors_set(1);
+    os.settle();
+    const main = engine.main_monitor();
+    const other: u8 = if (main == 0) 1 else 0;
+    try testing.expectEqual(other, engine.workspace_monitor(0));
+    try testing.expectEqual(other, engine.workspace_monitor(3));
+    try testing.expectEqual(main, engine.workspace_monitor(4));
+    try testing.expectEqual(main, engine.workspace_monitor(8));
+    // From the main display, an empty pinned workspace still opens on its own display.
+    os.command_run("focus-monitor 1");
+    os.command_run("workspace 5");
+    os.command_run("workspace 2");
+    os.settle();
+    try testing.expectEqual(@as(u8, 1), engine.monitors[other].workspace);
+    const app = os.app_launch("Zed", "dev.zed.Zed");
+    const a = open(os, app, .{});
+    os.settle();
+    try testing.expectEqual(@as(u8, 1), engine.window_find(a).?.workspace);
+    try testing.expect(engine.monitors[other].visible.overlap(frame_of(a), .x) > 0);
+    // Unplugged: everything is on the laptop, and workspace 2 can show there.
+    os.monitors_set(0);
+    os.settle();
+    try testing.expectEqual(@as(u8, 0), engine.workspace_monitor(1));
+    os.command_run("workspace 2");
+    os.settle();
+    try expect_frame(screen, a);
+    // Plugged back: workspace 2 goes back to its display, with its window.
+    os.monitors_set(1);
+    os.settle();
+    const other_again: u8 = if (engine.main_monitor() == 0) 1 else 0;
+    try testing.expectEqual(other_again, engine.workspace_monitor(1));
+}
+
+test "a reload that pins the shown workspace elsewhere moves it" {
+    const os = boot("");
+    os.monitors_set(1);
+    const app = os.app_launch("Zed", "dev.zed.Zed");
+    const a = open(os, app, .{});
+    os.settle();
+    const main = engine.main_monitor();
+    try testing.expectEqual(main, engine.workspace_monitor(engine.window_find(a).?.workspace));
+    var config: config_module.Config = undefined;
+    var buffer: [512]u8 = undefined;
+    var diagnostics = stdx.Text.init(&buffer);
+    try testing.expect(config.load("pin 1 other\n", &diagnostics));
+    engine.config_replace(&config);
+    os.command_run("focus-monitor 1");
+    os.settle();
+    // Workspace 1 now lives on the other display, and the window in use is still in view.
+    try testing.expectEqual(@as(u8, 0), engine.window_find(a).?.workspace);
+    try testing.expect(engine.workspace_monitor(0) != main);
+    try testing.expect(engine.workspace_visible(0));
+}
+
+test "move-workspace takes a workspace and its number to another monitor, past its pin" {
+    const os = boot("pin 1-5 main\npin 6-9 other");
+    os.monitors_set(1);
+    os.settle();
+    const main = engine.main_monitor();
+    const other: u8 = if (main == 0) 1 else 0;
+    os.command_run("workspace 3");
+    const app = os.app_launch("Zed", "dev.zed.Zed");
+    const a = open(os, app, .{});
+    os.settle();
+    try testing.expectEqual(main, engine.workspace_monitor(2));
+    // Workspace 3 goes to the other monitor, keeps its number and its window, and shows.
+    os.command_run(if (other == 0) "move-workspace 1" else "move-workspace 2");
+    os.settle();
+    try testing.expectEqual(other, engine.workspace_monitor(2));
+    try testing.expectEqual(@as(u8, 2), engine.window_find(a).?.workspace);
+    try testing.expectEqual(@as(u8, 2), engine.monitors[other].workspace);
+    try testing.expect(engine.monitors[main].workspace != 2);
+    try testing.expect(engine.monitors[other].visible.overlap(frame_of(a), .x) > 0);
+    // From the main monitor it is still reached by its number, over there.
+    os.command_run("focus-monitor next");
+    os.command_run("workspace 3");
+    os.settle();
+    try testing.expectEqual(other, engine.focused_monitor);
+    // And it can go back.
+    os.command_run("move-workspace next 3");
+    os.settle();
+    try testing.expectEqual(main, engine.workspace_monitor(2));
+}

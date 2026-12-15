@@ -1074,6 +1074,8 @@ pub const Simulator = struct {
             for (engine.monitors[0..engine.monitors_count], 0..) |*known, index| {
                 if (known.display != entry.display) continue;
                 if (in_use != null and in_use.? == index) continue;
+                // A pinned workspace goes where its pin says, not where it showed.
+                if (engine.workspace_monitor(entry.workspace) != index) continue;
                 assert(known.workspace == entry.workspace);
             }
         }

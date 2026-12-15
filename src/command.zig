@@ -140,6 +140,8 @@ pub const Command = union(enum) {
     send: Move,
     focus_monitor: Target,
     send_monitor: Move,
+    /// Moves a workspace, by default the one in use, to a monitor; it keeps its number.
+    move_workspace: struct { monitor: Target, workspace: ?Target },
     grid: Grid,
     move_floating: struct { dx: i32, dy: i32 },
     layout: Layout,
@@ -598,6 +600,7 @@ fn parse_compound(name: []const u8, words: *const Words) ParseError!Command {
         send,
         @"focus-monitor",
         @"send-monitor",
+        @"move-workspace",
         grid,
         @"move-floating",
         layout,
@@ -629,6 +632,14 @@ fn parse_compound(name: []const u8, words: *const Words) ParseError!Command {
             return .{ .focus_monitor = try parse_target(words.items[1], false) };
         },
         .@"send-monitor" => return .{ .send_monitor = try parse_move(words, false) },
+        .@"move-workspace" => {
+            if (words.count < 2) return error.MissingArgument;
+            if (words.count > 3) return error.TooManyArguments;
+            return .{ .move_workspace = .{
+                .monitor = try parse_target(words.items[1], false),
+                .workspace = if (words.count == 3) try parse_target(words.items[2], true) else null,
+            } };
+        },
         .grid => {
             try expect_count(words, 2);
             return .{ .grid = try parse_grid(words.items[1]) };
@@ -717,6 +728,7 @@ pub const reference = [_]Entry{
     .{ .syntax = "send <workspace> [--follow]", .summary = "send the window to a workspace" },
     .{ .syntax = "focus-monitor <monitor>", .summary = "focus a monitor" },
     .{ .syntax = "send-monitor <monitor> [--follow]", .summary = "send the window to a monitor" },
+    .{ .syntax = "move-workspace <monitor> [<workspace>]", .summary = "move a workspace to a monitor; it keeps its number" },
     .{
         .syntax = "query windows|workspaces|monitors|focus|tree|bindings|modes|commands|stats" ++
             " [--json]",
