@@ -204,6 +204,16 @@ final class BarView: NSView {
         iconCache[bundle] = i
         return i
     }
+    // A short fade when the highlight moves, so it glides instead of blinking.
+    func crossfade() {
+        wantsLayer = true
+        let t = CATransition()
+        t.type = .fade
+        t.duration = 0.12
+        t.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer?.add(t, forKey: "fade")
+    }
+
     func hover(_ n: Int?) {
         guard n != hovered else { return }
         hovered = n
@@ -1153,14 +1163,24 @@ final class Bar: NSObject, NSApplicationDelegate {
     // folded into the next one, so a burst of them costs two fetches, not one each.
     let fetchQueue = DispatchQueue(label: "tatami-bar.fetch", qos: .userInteractive)
 
+    // A fetch that started before the last instant highlight may answer with the old
+    // workspace; drawing it would make the highlight jump back and forth. Such a
+    // snapshot is dropped and asked again.
+    var fetchGeneration = 0
+    var shownGeneration = -1
+
     func schedule() {
         DispatchQueue.main.async {
             if self.pending { return }
             self.pending = true
             self.fetchQueue.async {
-                DispatchQueue.main.sync { self.pending = false }
+                var gen = 0
+                DispatchQueue.main.sync { self.pending = false; self.fetchGeneration += 1; gen = self.fetchGeneration }
                 let snapshot = self.fetch()
-                DispatchQueue.main.async { self.render(snapshot) }
+                DispatchQueue.main.async {
+                    if gen <= self.shownGeneration { self.schedule(); return }
+                    self.render(snapshot)
+                }
             }
         }
     }
@@ -1192,14 +1212,19 @@ final class Bar: NSObject, NSApplicationDelegate {
     // The workspace now shows on the monitor in use: mark it on that monitor's bar at once.
     func show(_ n: Int) {
         for (i, v) in views.enumerated() where monitors[i] == focusedMonitor || monitors[i] == 0 {
-            var list = v.workspaces.map { Workspace(index: $0.index, focused: $0.index == n, label: $0.label) }
+            // Keep each pill as it is (icons, title, empty or not) and move only the highlight.
+            var list = v.workspaces.map {
+                Workspace(index: $0.index, focused: $0.index == n, label: $0.label, windows: $0.windows, icons: $0.icons)
+            }
             if !list.contains(where: { $0.index == n }) {
-                list.append(Workspace(index: n, focused: true, label: ""))
+                list.append(Workspace(index: n, focused: true, label: "", windows: 0))
                 list.sort { $0.index < $1.index }
             }
+            if list.map({ $0.focused }) != v.workspaces.map({ $0.focused }) { v.crossfade() }
             v.workspaces = list
             v.display()
         }
+        shownGeneration = fetchGeneration
     }
 
     struct Shown {
@@ -1313,7 +1338,11 @@ final class Bar: NSObject, NSApplicationDelegate {
                     return false
                 }
             }
-            v.workspaces = list.sorted { $0.index < $1.index }
+            let next = list.sorted { $0.index < $1.index }
+            let key = { (l: [Workspace]) in l.map { "\($0.index)|\($0.focused)|\($0.label)|\($0.icons)|\($0.windows == 0)" } }
+            if key(next) == key(v.workspaces) && v.title == ((m == nil || m!.focused) ? s.title : "") { continue }
+            if next.map({ $0.focused }) != v.workspaces.map({ $0.focused }) { v.crossfade() }
+            v.workspaces = next
             v.title = (m == nil || m!.focused) ? s.title : ""
         }
         fullscreenHidden = s.fullscreen
