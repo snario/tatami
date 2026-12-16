@@ -300,7 +300,25 @@ final class BarView: NSView {
             x += ls.width + 12
         }
         truncated = []
-        let maxLabel: CGFloat = 140, iconSide: CGFloat = 15
+        let iconSide: CGFloat = 15
+        // Titles get as much room as there is: the longest cap up to 140 at which every pill
+        // fits left of the notch; below 40 they go and each pill is its number and icons.
+        func pillWidth(_ w: Workspace, _ cap: CGFloat) -> CGFloat {
+            let ns = NSAttributedString(string: "\(w.index)", attributes: [.font: bold]).size()
+            let n = w.icons.count
+            let iconsW = n == 0 ? 0 : CGFloat(n) * iconSide + CGFloat(n - 1) * 3
+            let lw = w.label.isEmpty || cap <= 0 ? 0
+                : min(NSAttributedString(string: w.label, attributes: [.font: text]).size().width.rounded(.up), cap)
+            let first: CGFloat = native ? 15 : 6
+            var inner = ns.width
+            if iconsW > 0 { inner += first + iconsW }
+            if lw > 0 { inner += (iconsW > 0 ? 5 : first) + lw }
+            return max(bh + 4, (inner + (native ? 18 : 16)).rounded()) + (native ? 4 : 5)
+        }
+        let room = leftLimit - x - (cfg.title && !title.isEmpty ? 180 : 8)
+        var maxLabel: CGFloat = 140
+        while maxLabel >= 40 && workspaces.reduce(0, { $0 + pillWidth($1, maxLabel) }) > room { maxLabel -= 4 }
+        if maxLabel < 40 { maxLabel = 0 }
         for w in workspaces {
             let ink = native ? (w.windows == 0 && !w.focused ? NSColor.secondaryLabelColor : cfg.foreground)
                 : w.focused ? cfg.accentText : (w.windows == 0 ? cfg.muted : cfg.foreground)
@@ -309,7 +327,7 @@ final class BarView: NSView {
             let ns = num.size(), ls = label.size()
             let icons = w.icons.compactMap { BarView.appIcon($0) }
             let iconsW = icons.isEmpty ? 0 : CGFloat(icons.count) * iconSide + CGFloat(icons.count - 1) * 3
-            let labelW = w.label.isEmpty ? 0 : min(ls.width.rounded(.up), maxLabel)
+            let labelW = w.label.isEmpty || maxLabel == 0 ? 0 : min(ls.width.rounded(.up), maxLabel)
             // Native: [ N | icon title ], the number set off by a hairline.
             let first: CGFloat = native ? 15 : 6
             var inner = ns.width
@@ -355,8 +373,8 @@ final class BarView: NSView {
                 cx += iconsW > 0 ? 5 : first
                 let ly = (rect.midY - ls.height / 2).rounded()
                 let box = NSRect(x: cx, y: ly, width: labelW, height: ls.height)
-                if ls.width > maxLabel { truncated.insert(w.index) }
-                if ls.width > maxLabel && hovered == w.index {
+                if ls.width > labelW { truncated.insert(w.index) }
+                if ls.width > labelW && hovered == w.index {
                     // Marquee: rest a moment, then scroll the whole title past and round again.
                     let gap: CGFloat = 32, cycle = ls.width + gap
                     let t = Date().timeIntervalSince(marqueeStart) - 0.5
@@ -369,8 +387,9 @@ final class BarView: NSView {
                 } else {
                     let para = NSMutableParagraphStyle()
                     para.lineBreakMode = .byTruncatingTail
+                    // One line, cut by character, so the "…" lands at the end of the box.
                     NSAttributedString(string: w.label, attributes: [.font: text, .foregroundColor: ink, .paragraphStyle: para])
-                        .draw(with: box, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+                        .draw(in: box)
                 }
             }
             boxes.append((rect, w.index))
