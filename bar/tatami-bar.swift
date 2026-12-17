@@ -44,6 +44,7 @@ struct BarConfig {
     var focusFollowsMouse = false         // focus the window under the pointer once it rests
     var appNames = true                   // name each workspace after its apps
     var native = true                     // style native: menu-bar material, no outlines
+    var wallpaper = false
     var material: NSVisualEffectView.Material = .headerView
     var leftOnly = true                   // span left: cover only left of the notch, keep the real menu-bar extras
 
@@ -124,11 +125,13 @@ struct BarConfig {
         case "clock": clockFormat = v
         case "battery": return bool { battery = $0 }
         case "material":
+            wallpaper = v == "wallpaper"
+            if wallpaper { return nil }
             let m: [String: NSVisualEffectView.Material] = ["menu": .menu, "titlebar": .titlebar, "header": .headerView,
                 "hud": .hudWindow, "under": .underWindowBackground, "sidebar": .sidebar, "popover": .popover,
                 "window": .windowBackground, "sheet": .sheet, "tooltip": .toolTip, "content": .contentBackground,
                 "fullscreen": .fullScreenUI, "selection": .selection]
-            guard let x = m[v] else { return "material is one of " + m.keys.sorted().joined(separator: ", ") }
+            guard let x = m[v] else { return "material is wallpaper or one of " + m.keys.sorted().joined(separator: ", ") }
             material = x; return nil
         case "span":
             guard v == "left" || v == "full" else { return "span is left or full" }
@@ -177,6 +180,34 @@ final class MenuAction: NSObject {
 struct TrayItem { let id: String; let icon: NSImage; let dot: NSColor?; let text: String }
 
 final class BarView: NSView {
+    // Draw the same aspect-fill crop as the desktop. A clear panel would expose
+    // the application menus under the workspace labels.
+    private var backdrop: NSImage?
+    func updateBackdrop(for screen: NSScreen) {
+        backdrop = nil
+        appearance = nil
+        guard cfg.native, cfg.wallpaper, bounds.width > 0, bounds.height > 0,
+              let url = NSWorkspace.shared.desktopImageURL(for: screen),
+              let image = NSImage(contentsOf: url), image.size.width > 0, image.size.height > 0 else { return }
+        let size = screen.frame.size
+        let scale = max(size.width / image.size.width, size.height / image.size.height)
+        let width = image.size.width * scale, height = image.size.height * scale
+        let dest = NSRect(x: (size.width - width) / 2,
+                          y: bounds.height - (size.height + height) / 2, width: width, height: height)
+        let strip = NSImage(size: bounds.size)
+        strip.lockFocus()
+        image.draw(in: dest)
+        // Continue the menu bar's lower shadow and one-pixel separator.
+        let pixel = 1 / screen.backingScaleFactor
+        NSGradient(starting: NSColor.black.withAlphaComponent(0.10), ending: .clear)?
+            .draw(in: NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height * 0.5), angle: 90)
+        NSColor.black.withAlphaComponent(0.38).setFill()
+        NSRect(x: 0, y: 0, width: bounds.width, height: pixel).fill()
+        strip.unlockFocus()
+        backdrop = strip
+        appearance = NSAppearance(named: .darkAqua)
+    }
+
     var cfg = BarConfig()
     var workspaces: [Workspace] = []
     var title = ""
@@ -283,6 +314,7 @@ final class BarView: NSView {
     override func draw(_ dirty: NSRect) {
         let native = cfg.native
         let bold = cfg.font(native ? .semibold : .bold), text = cfg.font(native ? .regular : .medium)
+        backdrop?.draw(in: bounds)
         if !native {
             cfg.background.setFill()
             bounds.fill()
@@ -977,6 +1009,8 @@ final class Bar: NSObject, NSApplicationDelegate {
         layout()
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { _ in self.layout(); self.updateStatus(); self.updateTray(); self.refresh() }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,
+                                                           object: nil, queue: .main) { _ in self.layout() }
         // Light and dark mode: the default colours are the system's dynamic ones.
         DistributedNotificationCenter.default().addObserver(forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
                                                             object: nil, queue: .main) { _ in self.redraw() }
@@ -1011,6 +1045,7 @@ final class Bar: NSObject, NSApplicationDelegate {
             let w = cfg.leftOnly ? left : s.frame.width
             panels[i].setFrame(NSRect(x: s.frame.minX, y: s.frame.maxY - h, width: w, height: h), display: true)
             views[i].leftLimit = left
+            views[i].updateBackdrop(for: s)
             (panels[i].contentView as? NSVisualEffectView)?.material = cfg.material
             views[i].needsDisplay = true
             panels[i].orderFrontRegardless()
