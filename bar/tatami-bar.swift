@@ -966,6 +966,27 @@ final class Bar: NSObject, NSApplicationDelegate {
         run(commands)
     }
 
+    // The menu bar picks light or dark from what is behind it, not from the system theme.
+    // A status item of no width lives in the menu bar and reports the look it has now.
+    var probe: NSStatusItem?
+    var probeLook: NSKeyValueObservation?
+    var menuBarLook: NSAppearance? { probe?.button?.effectiveAppearance }
+
+    func watchMenuBar() {
+        guard probe == nil else { return }
+        let item = NSStatusBar.system.statusItem(withLength: 0)
+        probe = item
+        probeLook = item.button?.observe(\.effectiveAppearance, options: [.new]) { _, _ in
+            DispatchQueue.main.async { self.applyLook() }
+        }
+    }
+
+    func applyLook() {
+        let look = cfg.native ? menuBarLook : nil
+        for p in panels where p.appearance?.name != look?.name { p.appearance = look }
+        redraw()
+    }
+
     func addPanel() {
         let v = BarView()
         v.cfg = cfg
@@ -1006,6 +1027,7 @@ final class Bar: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ note: Notification) {
         loadConfig()
+        watchMenuBar()
         layout()
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { _ in self.layout(); self.updateStatus(); self.updateTray(); self.refresh() }
@@ -1047,6 +1069,7 @@ final class Bar: NSObject, NSApplicationDelegate {
             views[i].leftLimit = left
             views[i].updateBackdrop(for: s)
             (panels[i].contentView as? NSVisualEffectView)?.material = cfg.material
+            panels[i].appearance = cfg.native ? menuBarLook : nil
             views[i].needsDisplay = true
             panels[i].orderFrontRegardless()
         }
