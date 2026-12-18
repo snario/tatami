@@ -215,6 +215,9 @@ final class BarView: NSView {
     var battery = ""
     var batteryLevel = -1, batteryCharging = false
     var leftLimit: CGFloat = 800
+    // With Reduce Transparency on, macOS paints the menu bar flat: 30 points of one grey,
+    // a one-pixel highlight, then a pixel that shows what is below. Paint the same.
+    var solid = false
     var boxes: [(NSRect, Int)] = []
     var tray: [TrayItem] = []
     var trayRects: [(NSRect, String)] = []
@@ -315,6 +318,20 @@ final class BarView: NSView {
         let native = cfg.native
         let bold = cfg.font(native ? .semibold : .bold), text = cfg.font(native ? .regular : .medium)
         backdrop?.draw(in: bounds)
+        if native && solid {
+            let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            let px = 1 / (window?.backingScaleFactor ?? 2)
+            NSColor.clear.setFill()
+            bounds.fill()
+            // The menu bar paints these as raw values of the display, not as sRGB colours.
+            let level: CGFloat = dark ? 32 / 255 : 246 / 255
+            let space = window?.screen?.colorSpace ?? .deviceRGB
+            NSColor(colorSpace: space, components: [level, level, level, 1], count: 4).setFill()
+            NSRect(x: 0, y: 2 * px, width: bounds.width, height: bounds.height - 2 * px).fill()
+            let edge: CGFloat = dark ? 198 / 255 : 216 / 255
+            NSColor(colorSpace: space, components: [edge, edge, edge, 1], count: 4).setFill()
+            NSRect(x: 0, y: px, width: bounds.width, height: px).fill()
+        }
         if !native {
             cfg.background.setFill()
             bounds.fill()
@@ -982,9 +999,7 @@ final class Bar: NSObject, NSApplicationDelegate {
     }
 
     func applyLook() {
-        let look = cfg.native ? menuBarLook : nil
-        for p in panels where p.appearance?.name != look?.name { p.appearance = look }
-        redraw()
+        layout()
     }
 
     func addPanel() {
@@ -1003,11 +1018,14 @@ final class Bar: NSObject, NSApplicationDelegate {
             fx.material = cfg.material
             fx.blendingMode = .behindWindow
             fx.state = .active
+            fx.autoresizingMask = [.width, .height]
             v.autoresizingMask = [.width, .height]
-            fx.addSubview(v)
+            let box = NSView()
+            box.addSubview(fx)
+            box.addSubview(v)
             p.isOpaque = false
             p.backgroundColor = .clear
-            p.contentView = fx
+            p.contentView = box
         } else {
             p.isOpaque = true
             p.contentView = v
@@ -1032,6 +1050,8 @@ final class Bar: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { _ in self.layout(); self.updateStatus(); self.updateTray(); self.refresh() }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,
+                                                           object: nil, queue: .main) { _ in self.layout() }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
                                                            object: nil, queue: .main) { _ in self.layout() }
         // Light and dark mode: the default colours are the system's dynamic ones.
         DistributedNotificationCenter.default().addObserver(forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
@@ -1068,7 +1088,20 @@ final class Bar: NSObject, NSApplicationDelegate {
             panels[i].setFrame(NSRect(x: s.frame.minX, y: s.frame.maxY - h, width: w, height: h), display: true)
             views[i].leftLimit = left
             views[i].updateBackdrop(for: s)
-            (panels[i].contentView as? NSVisualEffectView)?.material = cfg.material
+            let solid = cfg.native && NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            if let fx = panels[i].contentView?.subviews.first as? NSVisualEffectView {
+                fx.frame = panels[i].contentView!.bounds
+                fx.material = cfg.material
+                fx.isHidden = solid
+            }
+            views[i].frame = panels[i].contentView?.bounds ?? .zero
+            views[i].solid = solid
+            // Vibrant looks lighten flat colours; the flat menu bar is the plain one.
+            if solid {
+                let vibrant = menuBarLook?.name
+                panels[i].appearance = NSAppearance(named: vibrant == .vibrantLight ? .aqua : vibrant == .vibrantDark ? .darkAqua
+                    : (NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) ?? .aqua))
+            }
             panels[i].appearance = cfg.native ? menuBarLook : nil
             views[i].needsDisplay = true
             panels[i].orderFrontRegardless()
