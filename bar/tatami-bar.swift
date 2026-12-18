@@ -324,7 +324,7 @@ final class BarView: NSView {
             NSColor.clear.setFill()
             bounds.fill()
             // The menu bar paints these as raw values of the display, not as sRGB colours.
-            let level: CGFloat = dark ? 32 / 255 : 246 / 255
+            let level: CGFloat = dark ? 32 / 255 : 218 / 255
             let space = window?.screen?.colorSpace ?? .deviceRGB
             NSColor(colorSpace: space, components: [level, level, level, 1], count: 4).setFill()
             NSRect(x: 0, y: 2 * px, width: bounds.width, height: bounds.height - 2 * px).fill()
