@@ -21,6 +21,13 @@ domain="gui/$(id -u)"
 ./zig/zig build -Doptimize=ReleaseSafe
 
 launchctl bootout "$domain/$label" 2>/dev/null || true
+# bootout returns before the old process is gone, and bootstrap fails with "Input/output
+# error" while it is still there: wait for it, for at most ten seconds.
+tries=0
+while launchctl print "$domain/$label" >/dev/null 2>&1 && [ "$tries" -lt 100 ]; do
+    sleep 0.1
+    tries=$((tries + 1))
+done
 mkdir -p "$(dirname "$bin")" "$(dirname "$plist")" "$(dirname "$log")"
 cp zig-out/bin/tatami "$bin.new"
 identity="${TATAMI_SIGN_IDENTITY:-}"

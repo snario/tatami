@@ -19,6 +19,13 @@ mkdir -p zig-out/bin "$(dirname "$bin")" "$(dirname "$plist")" "$(dirname "$log"
 swiftc -O -o zig-out/bin/tatami-bar bar/tatami-bar.swift
 
 launchctl bootout "$domain/$label" 2>/dev/null || true
+# bootout returns before the old process is gone, and bootstrap fails with "Input/output
+# error" while it is still there: wait for it, for at most ten seconds.
+tries=0
+while launchctl print "$domain/$label" >/dev/null 2>&1 && [ "$tries" -lt 100 ]; do
+    sleep 0.1
+    tries=$((tries + 1))
+done
 cp zig-out/bin/tatami-bar "$bin.new"
 identity="${TATAMI_SIGN_IDENTITY:-}"
 if [ -z "$identity" ] && [ -f "$HOME/.config/tatami/sign-identity" ]; then
