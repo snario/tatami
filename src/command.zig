@@ -145,8 +145,13 @@ pub const Command = union(enum) {
     grid: Grid,
     move_floating: struct { dx: i32, dy: i32 },
     layout: Layout,
+    /// Keeps the whole arrangement under a name, to be put back with layout_load.
+    layout_save: Label,
+    layout_load: Label,
     close,
     close_others,
+    /// Puts back the layout as it was before the last command that changed it.
+    undo,
     exec: Span,
     query: QueryRequest,
     reload,
@@ -578,13 +583,14 @@ fn parse_query(words: *Words) ParseError!Command {
 }
 
 fn parse_simple(name: []const u8, words: *const Words) ?ParseError!Command {
-    const Kind = enum { balance, retile, @"close-others", reload, quit };
+    const Kind = enum { balance, retile, @"close-others", undo, reload, quit };
     const kind = std.meta.stringToEnum(Kind, name) orelse return null;
     if (words.count > 1) return error.TooManyArguments;
     return switch (kind) {
         .balance => .balance,
         .retile => .retile,
         .@"close-others" => .close_others,
+        .undo => .undo,
         .reload => .reload,
         .quit => .quit,
     };
@@ -651,6 +657,12 @@ fn parse_compound(name: []const u8, words: *const Words) ParseError!Command {
             return .{ .move_floating = .{ .dx = dx, .dy = dy } };
         },
         .layout => {
+            if (words.count == 3) {
+                const label = Label.parse(words.items[2]) orelse return error.BadArgument;
+                if (std.mem.eql(u8, words.items[1], "save")) return .{ .layout_save = label };
+                if (std.mem.eql(u8, words.items[1], "load")) return .{ .layout_load = label };
+                return error.BadArgument;
+            }
             try expect_count(words, 2);
             return .{ .layout = try parse_enum(Layout, words.items[1]) };
         },
@@ -720,8 +732,13 @@ pub const reference = [_]Entry{
     .{ .syntax = "grid rows:cols:x:y:w:h", .summary = "place a floating window on a grid" },
     .{ .syntax = "move-floating <dx> <dy>", .summary = "nudge a floating window" },
     .{ .syntax = "layout bsp|float", .summary = "tile or float the whole workspace" },
+    .{
+        .syntax = "layout save|load <name>",
+        .summary = "keep every workspace's arrangement under a name, or put it back",
+    },
     .{ .syntax = "close [<window>]", .summary = "close a window" },
     .{ .syntax = "close-others", .summary = "close every other window of the workspace" },
+    .{ .syntax = "undo", .summary = "put the layout back as it was before the last change" },
     .{ .syntax = "label [<window>] <name>|--clear", .summary = "name a window" },
     .{ .syntax = "label-workspace <name>|--clear", .summary = "name the workspace in use" },
     .{ .syntax = "workspace <workspace>", .summary = "show a workspace" },
@@ -937,4 +954,18 @@ test "a label is none of the words with a meaning, in capitals or not" {
     var pool: StringPool = .{};
     try testing.expectError(error.BadArgument, parse("label Below", &pool));
     try testing.expectError(error.BadArgument, parse("workspace Recent", &pool));
+}
+
+test "parse undo and saved layouts" {
+    var pool: StringPool = .{};
+    try testing.expectEqual(Command.undo, try parse("undo", &pool));
+    try testing.expectError(error.TooManyArguments, parse("undo 2", &pool));
+    const save = try parse("layout save coding", &pool);
+    try testing.expectEqualStrings("coding", save.layout_save.slice());
+    const load = try parse("layout load Meeting-2", &pool);
+    try testing.expectEqualStrings("Meeting-2", load.layout_load.slice());
+    try testing.expectEqual(Command{ .layout = .bsp }, try parse("layout bsp", &pool));
+    try testing.expectError(error.BadArgument, parse("layout keep coding", &pool));
+    try testing.expectError(error.BadArgument, parse("layout save 2", &pool));
+    try testing.expectError(error.MissingArgument, parse("layout", &pool));
 }

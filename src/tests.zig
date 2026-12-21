@@ -17,4 +17,5 @@ test {
     _ = @import("scenarios_review.zig");
     _ = @import("scenarios_hostile.zig");
     _ = @import("scenarios_restart.zig");
+    _ = @import("scenarios_undo.zig");
 }

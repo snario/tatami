@@ -67,6 +67,10 @@ pub const backoff_max_ms: u32 = 8000;
 /// The furthest one command moves a floating window: more than any desk of displays is
 /// wide, and little enough that the sums stay far from the end of the numbers.
 pub const nudge_max: i32 = 1 << 20;
+/// How many layout changes undo can take back, one after another.
+pub const undo_max: u32 = 16;
+/// How many arrangements layout save keeps by name.
+pub const layouts_max: u32 = 8;
 
 const workspace_none: u8 = std.math.maxInt(u8);
 
@@ -386,6 +390,43 @@ pub const Monitor = struct {
 
 const FocusPending = struct { id: WindowId, deadline_ms: u64 };
 
+/// What a snapshot keeps of one window: where it belongs and how it is laid out.
+const SnapshotWindow = struct {
+    id: WindowId,
+    pid: i32,
+    /// Tells the windows of one application from another's across a relaunch, when the
+    /// window ids and processes are new.
+    app_key: u64,
+    workspace: u8,
+    mode: Mode,
+    zoom: Zoom,
+    sticky: bool,
+    mode_by_user: bool,
+    auto_floated: bool,
+    float_rect: Rect,
+};
+
+/// Everything that makes the layout, for undo and for layout save and load: the trees,
+/// the workspaces, what each monitor shows, each window's place and the focus.
+const Snapshot = struct {
+    forest: tree.Forest,
+    workspaces: [workspaces_max]Workspace,
+    monitors_count: u32,
+    displays: [monitors_max]u32,
+    shown: [monitors_max]u8,
+    windows: [windows_max]SnapshotWindow,
+    windows_count: u32,
+    focused_window: WindowId,
+    focused_monitor: u8,
+    recent_monitor: u8,
+    recent_workspace: u8,
+};
+
+const SavedLayout = struct {
+    name: command.Label = .{},
+    snapshot: Snapshot = undefined,
+};
+
 const Slot = struct {
     beside: WindowId = 0,
     beside_last: WindowId = 0,
@@ -457,6 +498,16 @@ pub const Engine = struct {
     stats: Stats,
     /// The configuration changed since the last step: pins are checked again.
     pins_dirty: bool,
+    /// The layouts before the last commands that changed them; the newest is just before
+    /// undo_head.
+    undo_ring: [undo_max]Snapshot,
+    undo_head: u32,
+    undo_count: u32,
+    /// The layout before the command of this step, kept in undo_ring if it changed.
+    undo_staging: Snapshot,
+    undo_staged: bool,
+    layouts: [layouts_max]SavedLayout,
+    layouts_count: u32,
 
     pub fn init(engine: *Engine, config: *const Config) void {
         engine.config = config.*;
@@ -489,6 +540,10 @@ pub const Engine = struct {
         engine.view_hash = 0;
         engine.notes_count = 0;
         engine.stats = .{};
+        engine.undo_head = 0;
+        engine.undo_count = 0;
+        engine.undo_staged = false;
+        engine.layouts_count = 0;
     }
 
     /// Swaps in a new configuration. Existing windows keep their mode; rules only apply to
@@ -569,6 +624,7 @@ pub const Engine = struct {
         if (engine.stopped) return engine.effects[0..0];
         const focus_before = engine.focused_window;
         const workspace_before = engine.workspace_current();
+        const hash_before = engine.view_hash;
         engine.stats.events += 1;
         if (engine.monitors_count > 0) engine.pins_apply();
         switch (event) {
@@ -598,6 +654,12 @@ pub const Engine = struct {
             engine.emit(.query_focus);
         }
         engine.notes_derive(focus_before, workspace_before);
+        if (engine.undo_staged) {
+            engine.undo_staged = false;
+            // A command that changed nothing, such as a swap with no neighbour, is not
+            // one that undo takes back.
+            if (engine.view_hash != hash_before) engine.undo_commit();
+        }
         engine.stats.effects += engine.effects_count;
         return engine.effects[0..engine.effects_count];
     }
@@ -2026,6 +2088,14 @@ pub const Engine = struct {
                 engine.sticky_home(window);
                 window.quiet_until_ms = 0;
             },
+            .call => {
+                if (window.tab_of != 0) return;
+                engine.mode_set(window, .floating);
+                window.sticky = true;
+                window.rule_placed = true;
+                window.quiet_until_ms = 0;
+                engine.call_place(window);
+            },
             .ignore => window.ignored = true,
             .workspace => |target| {
                 // A tab stays with its window and a sticky window with its monitor.
@@ -2037,6 +2107,29 @@ pub const Engine = struct {
                 window.quiet_until_ms = engine.now_ms + quiet_ms;
             },
         }
+    }
+
+    /// A call goes to the top right corner of a display other than the one in use, so
+    /// that it covers none of the work, and stays in view there as workspaces change. A
+    /// call that has the keyboard already is where the user looks: it stays put.
+    fn call_place(engine: *Engine, window: *Window) void {
+        assert(window.sticky and window.mode == .floating);
+        if (engine.monitors_count == 0) return;
+        if (engine.focused_window == window.id or engine.monitors_count == 1) {
+            return engine.sticky_home(window);
+        }
+        const monitor: u8 = if (engine.focused_monitor == 0) 1 else 0;
+        const shown = engine.monitors[monitor].workspace;
+        if (window.workspace != shown) engine.window_move(window, shown);
+        const area = engine.monitors[monitor].visible;
+        const size = rect_within(window.float_rect, area);
+        const margin = 16;
+        window.float_rect = rect_within(.{
+            .x = area.right() - size.w - margin,
+            .y = area.y + margin,
+            .w = size.w,
+            .h = size.h,
+        }, area);
     }
 
     fn on_title_changed(engine: *Engine, id: WindowId, title: []const u8) void {
@@ -2095,11 +2188,12 @@ pub const Engine = struct {
 
     /// The time that a floating window had to come back from native fullscreen is up:
     /// it floats where it is now, and is ours to place again.
-    fn float_return(window: *Window) void {
+    fn float_return(engine: *Engine, window: *Window) void {
         assert(window.float_return_until_ms != 0);
         window.float_return_until_ms = 0;
         if (window.mode == .floating and window.zoom == .none and window.managed()) {
             window.float_rect = window.actual;
+            engine.float_rescue(window);
         }
     }
 
@@ -2244,7 +2338,12 @@ pub const Engine = struct {
         if (frame.eql(window.actual)) return; // The echo of a frame we set.
         window.actual = frame;
         if (!window.desired_valid) {
-            if (window.mode == .floating and window.managed()) window.float_rect = frame;
+            if (window.mode == .floating and window.managed()) {
+                window.float_rect = frame;
+                // Back from fullscreen, macOS may put it where it was parked: that is
+                // nowhere the user can reach it, and it comes back to the middle instead.
+                engine.float_rescue(window);
+            }
             return;
         }
         if (frame.eql(window.desired) or window.frozen) return;
@@ -2389,7 +2488,7 @@ pub const Engine = struct {
         for (&engine.windows) |*window| {
             if (window.id == 0) continue;
             const until_ms = window.float_return_until_ms;
-            if (until_ms != 0 and until_ms <= engine.now_ms) float_return(window);
+            if (until_ms != 0 and until_ms <= engine.now_ms) engine.float_return(window);
             if (window.recheck_at_ms == 0) continue;
             if (window.recheck_at_ms <= engine.now_ms) engine.recheck(window);
         }
@@ -2601,6 +2700,8 @@ pub const Engine = struct {
             else => {},
         }
         if (engine.monitors_count == 0) return;
+        if (undoable(cmd)) engine.snapshot_take(&engine.undo_staging);
+        engine.undo_staged = undoable(cmd);
         if (engine.command_targeted(cmd)) return;
         switch (cmd) {
             .focus => |direction| engine.command_focus(direction),
@@ -2657,6 +2758,9 @@ pub const Engine = struct {
                 engine.float_settle(window);
             },
             .layout => |layout| engine.command_layout(layout),
+            .layout_save => |name| engine.command_layout_save(name),
+            .layout_load => |name| engine.command_layout_load(name),
+            .undo => engine.command_undo(),
             .close => {
                 const window = engine.focused() orelse return;
                 engine.emit(.{ .close_window = .{ .id = window.id, .pid = window.pid } });
@@ -3383,6 +3487,270 @@ pub const Engine = struct {
                     const tiles = window.kind == .standard and window.resizable and !window.sticky;
                     if (tiles) engine.mode_set(window, .tiled);
                 },
+            }
+        }
+    }
+
+    // Undo and saved layouts.
+
+    /// The commands that change the layout. Closing a window is not one: a closed window
+    /// cannot be brought back.
+    fn undoable(cmd: Command) bool {
+        return switch (cmd) {
+            .swap,
+            .swap_windows,
+            .warp,
+            .move,
+            .resize_edge,
+            .resize_dimension,
+            .resize_ratio,
+            .zoom,
+            .float,
+            .tile,
+            .balance,
+            .retile,
+            .rotate,
+            .mirror,
+            .toggle,
+            .send,
+            .send_monitor,
+            .move_workspace,
+            .grid,
+            .move_floating,
+            .layout,
+            .layout_load,
+            => true,
+            else => false,
+        };
+    }
+
+    fn app_key(engine: *const Engine, window: *const Window) u64 {
+        const app = &engine.apps[window.app];
+        const text = if (app.bundle_len > 0) app.bundle_slice() else app.name_slice();
+        var hash: u64 = 0xcbf29ce484222325;
+        for (text) |byte| hash = hash_mix(hash, byte);
+        return hash;
+    }
+
+    fn snapshot_take(engine: *const Engine, snapshot: *Snapshot) void {
+        snapshot.forest = engine.forest;
+        snapshot.workspaces = engine.workspaces;
+        snapshot.monitors_count = engine.monitors_count;
+        for (engine.monitors[0..engine.monitors_count], 0..) |*monitor, index| {
+            snapshot.displays[index] = monitor.display;
+            snapshot.shown[index] = monitor.workspace;
+        }
+        var count: u32 = 0;
+        for (&engine.windows) |*window| {
+            if (window.id == 0) continue;
+            snapshot.windows[count] = .{
+                .id = window.id,
+                .pid = window.pid,
+                .app_key = engine.app_key(window),
+                .workspace = window.workspace,
+                .mode = window.mode,
+                .zoom = window.zoom,
+                .sticky = window.sticky,
+                .mode_by_user = window.mode_by_user,
+                .auto_floated = window.auto_floated,
+                .float_rect = window.float_rect,
+            };
+            count += 1;
+        }
+        snapshot.windows_count = count;
+        snapshot.focused_window = engine.focused_window;
+        snapshot.focused_monitor = engine.focused_monitor;
+        snapshot.recent_monitor = engine.recent_monitor;
+        snapshot.recent_workspace = engine.recent_workspace;
+    }
+
+    fn undo_commit(engine: *Engine) void {
+        engine.undo_ring[engine.undo_head] = engine.undo_staging;
+        engine.undo_head = (engine.undo_head + 1) % undo_max;
+        engine.undo_count = @min(engine.undo_count + 1, undo_max);
+    }
+
+    fn command_undo(engine: *Engine) void {
+        if (engine.undo_count == 0) return engine.fail("not-found: nothing to undo", .{});
+        engine.undo_head = (engine.undo_head + undo_max - 1) % undo_max;
+        engine.undo_count -= 1;
+        const snapshot = &engine.undo_ring[engine.undo_head];
+        if (snapshot.monitors_count != engine.monitors_count) {
+            engine.undo_count = 0;
+            return engine.fail("conflict: the displays changed since, nothing to undo", .{});
+        }
+        engine.snapshot_restore(snapshot, false);
+    }
+
+    fn layout_find(engine: *Engine, name: command.Label) ?*SavedLayout {
+        for (engine.layouts[0..engine.layouts_count]) |*layout| {
+            if (stdx.eql_ignore_case(layout.name.slice(), name.slice())) return layout;
+        }
+        return null;
+    }
+
+    fn command_layout_save(engine: *Engine, name: command.Label) void {
+        const layout = engine.layout_find(name) orelse blk: {
+            if (engine.layouts_count == layouts_max) {
+                return engine.fail("full: {d} layouts are saved already", .{layouts_max});
+            }
+            engine.layouts_count += 1;
+            break :blk &engine.layouts[engine.layouts_count - 1];
+        };
+        layout.name = name;
+        engine.snapshot_take(&layout.snapshot);
+    }
+
+    fn command_layout_load(engine: *Engine, name: command.Label) void {
+        const layout = engine.layout_find(name) orelse {
+            return engine.fail("not-found: no layout is saved as {s}", .{name.slice()});
+        };
+        engine.snapshot_restore(&layout.snapshot, true);
+    }
+
+    /// The window that a snapshot's window is now, if it is still there. With by_app, a
+    /// window of the same application that the snapshot does not know stands in for one
+    /// that closed: the application was quit and opened again since.
+    fn snapshot_match(
+        engine: *Engine,
+        snapshot: *const Snapshot,
+        before: *const SnapshotWindow,
+        by_app: bool,
+        claimed: *const [windows_max]bool,
+    ) ?*Window {
+        if (engine.window_find(before.id)) |window| {
+            if (window.pid == before.pid) return window;
+        }
+        if (!by_app) return null;
+        for (&engine.windows, 0..) |*window, index| {
+            if (window.id == 0 or claimed[index] or window.tab_of != 0) continue;
+            if (engine.app_key(window) != before.app_key) continue;
+            if (snapshot_knows(snapshot, window)) continue;
+            return window;
+        }
+        return null;
+    }
+
+    fn snapshot_knows(snapshot: *const Snapshot, window: *const Window) bool {
+        for (snapshot.windows[0..snapshot.windows_count]) |*before| {
+            if (before.id == window.id and before.pid == window.pid) return true;
+        }
+        return false;
+    }
+
+    /// Puts the layout back as the snapshot has it. Windows that closed since leave their
+    /// place to their neighbours; windows that opened since stay where they are.
+    fn snapshot_restore(engine: *Engine, snapshot: *const Snapshot, by_app: bool) void {
+        assert(engine.monitors_count > 0);
+        engine.forest = snapshot.forest;
+        for (&engine.workspaces, &snapshot.workspaces) |*workspace, *before| {
+            const shown_seq = workspace.shown_seq;
+            workspace.* = before.*;
+            workspace.shown_seq = shown_seq;
+        }
+        var claimed: [windows_max]bool = @splat(false);
+        var focus: WindowId = 0;
+        for (snapshot.windows[0..snapshot.windows_count]) |*before| {
+            const window = engine.snapshot_match(snapshot, before, by_app, &claimed) orelse continue;
+            const index = (@intFromPtr(window) - @intFromPtr(&engine.windows)) / @sizeOf(Window);
+            claimed[index] = true;
+            if (window.id != before.id) engine.window_rename_in_forest(before.id, window.id);
+            if (before.id == snapshot.focused_window) focus = window.id;
+            if (window.tab_of != 0) continue;
+            window.workspace = before.workspace;
+            window.mode = before.mode;
+            window.zoom = before.zoom;
+            window.sticky = before.sticky;
+            window.mode_by_user = before.mode_by_user;
+            window.auto_floated = before.auto_floated;
+            window.float_rect = before.float_rect;
+        }
+        for (&engine.windows) |*window| {
+            if (window.id == 0 or window.tab_of != 0) continue;
+            if (window.mode == .tiled) {
+                window.sticky = false;
+                window.auto_floated = false;
+            }
+            if (window.zoom == .parent and !window.in_layout()) window.zoom = .none;
+            engine.tabs_follow(window);
+        }
+        engine.leaves_settle();
+        for (engine.monitors[0..engine.monitors_count], 0..) |*monitor, index| {
+            // A display that is not the one the snapshot knew keeps what it shows.
+            if (index >= snapshot.monitors_count) continue;
+            if (snapshot.displays[index] != monitor.display) continue;
+            monitor.workspace = snapshot.shown[index];
+        }
+        engine.shown_settle();
+        engine.sticky_follow();
+        if (snapshot.recent_monitor < engine.monitors_count) {
+            engine.recent_monitor = snapshot.recent_monitor;
+        }
+        engine.recent_workspace = snapshot.recent_workspace;
+        for (&engine.windows) |*window| {
+            if (window.id == 0) continue;
+            window.desired_valid = false;
+            engine.float_rescue(window);
+        }
+        if (engine.window_find(focus)) |window| {
+            if (window.focusable() and engine.workspace_visible(window.workspace)) {
+                return engine.focus_request(window);
+            }
+        }
+        const monitor = @min(snapshot.focused_monitor, engine.monitors_count - 1);
+        engine.workspace_focus(engine.monitors[monitor].workspace);
+    }
+
+    fn window_rename_in_forest(engine: *Engine, from: WindowId, to: WindowId) void {
+        assert(engine.forest.leaf_find(to) == node_none);
+        const leaf = engine.forest.leaf_find(from);
+        if (leaf != node_none) engine.forest.nodes[leaf].window = to;
+        for (&engine.workspaces) |*workspace| {
+            if (workspace.last_focus == from) workspace.last_focus = to;
+        }
+    }
+
+    /// Makes the trees hold exactly the windows that are in the layout, each in the tree
+    /// of its own workspace.
+    fn leaves_settle(engine: *Engine) void {
+        var stale: [windows_max]WindowId = undefined;
+        for (&engine.workspaces, 0..) |*workspace, index| {
+            var count: u32 = 0;
+            var leaf = engine.forest.leaf_first(workspace.root);
+            while (leaf != node_none) : (leaf = engine.forest.leaf_next(workspace.root, leaf)) {
+                const id = engine.forest.nodes[leaf].window;
+                const keep = if (engine.window_find(id)) |window|
+                    window.in_layout() and window.workspace == index
+                else
+                    false;
+                if (keep) continue;
+                assert(count < windows_max);
+                stale[count] = id;
+                count += 1;
+            }
+            for (stale[0..count]) |id| engine.forest.remove(&workspace.root, id);
+        }
+        for (&engine.windows) |*window| {
+            if (window.id == 0 or !window.in_layout()) continue;
+            if (engine.forest.leaf_find(window.id) == node_none) engine.tree_insert(window);
+        }
+    }
+
+    /// Each monitor shows a workspace of its own, and no workspace shows twice.
+    fn shown_settle(engine: *Engine) void {
+        const count = engine.monitors_count;
+        for (engine.monitors[0..count], 0..) |*monitor, index| {
+            const workspace = monitor.workspace;
+            var taken = workspace >= workspaces_max;
+            if (!taken) taken = engine.workspace_monitor(workspace) != index;
+            for (engine.monitors[0..index]) |*other| {
+                if (other.workspace == workspace) taken = true;
+            }
+            if (taken) monitor.workspace = workspace_none;
+        }
+        for (engine.monitors[0..count], 0..) |*monitor, index| {
+            if (monitor.workspace == workspace_none) {
+                monitor.workspace = engine.workspace_pick(@intCast(index));
             }
         }
     }

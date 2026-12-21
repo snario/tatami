@@ -98,11 +98,30 @@ switch workspace and option-shift-N to send a window there.
 Keys are named as in skhd (`return`, `pageup`, `f13`, `kp5`, ...), and any key can be
 given by its code: `bind alt-0x32 : ...`. A hot key that macOS refuses is named in the log.
 
-A key that macOS keeps for a shortcut of its own never reaches tatami, and nothing is
-logged: the hot key registers, but macOS acts on the key first. ctrl-left and ctrl-right,
-which the built-in configuration binds to the previous and next workspace on the display,
-are Mission Control's "Move left a space" and "Move right a space" until those are turned
-off in System Settings > Keyboard > Keyboard Shortcuts > Mission Control.
+A key that macOS keeps for a shortcut of its own never reaches tatami: the hot key
+registers, but macOS acts on the key first. tatami reads macOS's keyboard shortcuts and
+names every binding that one of them takes, in the log at start and at reload and in
+`tatami check`. ctrl-left and ctrl-right, which the built-in configuration binds to the
+previous and next workspace on the display, are Mission Control's "Move left a space" and
+"Move right a space" until those are turned off in System Settings > Keyboard > Keyboard
+Shortcuts > Mission Control.
+
+`undo` (option-z) puts the layout back as it was before the last command that changed
+it: a swap, warp, resize, send, float, rotate, a moved workspace. Pressed again it goes
+further back, up to sixteen changes. A window that closed since leaves its place to its
+neighbours, and one that opened since stays where it is. Closing a window is not undone.
+
+`layout save <name>` keeps the whole arrangement: every workspace's tiles with their
+splits and ratios, what floats and where, and what each display shows. `layout load
+<name>` puts it back, and is itself undone by `undo`. A window that closed since is
+stood in for by a window of the same application that opened since, so a layout
+survives an application being quit and opened again. Layouts last until tatami quits.
+
+The `call` rule action is for call and meeting windows: the window floats in the top
+right corner of the display not in use and stays in view there whatever workspace that
+display shows, so a call never covers the work or moves a tile. With one display it
+stays in view where it opened. The built-in configuration has rules for Slack huddles,
+Zoom meetings and FaceTime.
 
 Binding modes work as in AeroSpace: `bind mode:<name> <chord> : <command>` binds a key only
 while that mode is active, and `mode <name>` switches (also `tatami mode main` from the

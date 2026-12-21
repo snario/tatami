@@ -219,6 +219,9 @@ const commands = [_][]const u8{
     "query workspaces --json",          "query monitors --json",      "query focus --json",
     "query stats --json",               "query commands",             "query modes --json",
     "float --bounds 0.25,0.25,0.5,0.5", "toggle accordion",
+    // Taking back a change, and saved arrangements put back over a layout that moved on.
+    "undo",                             "undo",                       "layout save one",
+    "layout load one",                  "layout save two",            "layout load two",
 };
 
 pub const Coverage = struct {

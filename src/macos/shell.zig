@@ -1571,6 +1571,108 @@ fn config_read() bool {
     return false;
 }
 
+// macOS's own keyboard shortcuts.
+
+const system_shortcuts_max = 512;
+
+fn cf_string(text: [*:0]const u8) Ref {
+    return c.CFStringCreateWithCString(null, text, c.string_encoding_utf8);
+}
+
+/// A number, or a boolean, as the preferences may keep either; null for anything else.
+fn cf_integer(value: Ref) ?i64 {
+    if (value == null) return null;
+    const kind = c.CFGetTypeID(value);
+    if (kind == c.CFBooleanGetTypeID()) return c.CFBooleanGetValue(value);
+    if (kind != c.CFNumberGetTypeID()) return null;
+    var number: i64 = 0;
+    if (c.CFNumberGetValue(value, c.number_type_sint64, &number) == 0) return null;
+    return number;
+}
+
+/// The shortcuts of macOS that are on: the ones its preferences list as on, and the
+/// defaults that they do not list at all. Anything that is not as expected is skipped.
+fn system_shortcuts_read(out: []config_module.SystemShortcut) usize {
+    const domain = cf_string("com.apple.symbolichotkeys");
+    defer c.CFRelease(domain);
+    const key = cf_string("AppleSymbolicHotKeys");
+    defer c.CFRelease(key);
+    const name_enabled = cf_string("enabled");
+    defer c.CFRelease(name_enabled);
+    const name_value = cf_string("value");
+    defer c.CFRelease(name_value);
+    const name_parameters = cf_string("parameters");
+    defer c.CFRelease(name_parameters);
+    var listed: [system_shortcuts_max]u32 = undefined;
+    var listed_count: usize = 0;
+    var count: usize = 0;
+    const all = c.CFPreferencesCopyAppValue(key, domain);
+    if (all != null) {
+        defer c.CFRelease(all);
+        if (c.CFGetTypeID(all) == c.CFDictionaryGetTypeID()) {
+            const total: usize = @intCast(@max(0, c.CFDictionaryGetCount(all)));
+            var keys: [system_shortcuts_max]Ref = undefined;
+            var values: [system_shortcuts_max]Ref = undefined;
+            if (total <= system_shortcuts_max) {
+                c.CFDictionaryGetKeysAndValues(all, &keys, &values);
+                for (keys[0..total], values[0..total]) |id_text, entry| {
+                    if (id_text == null or c.CFGetTypeID(id_text) != c.CFStringGetTypeID()) continue;
+                    if (entry == null or c.CFGetTypeID(entry) != c.CFDictionaryGetTypeID()) continue;
+                    const id: u32 = @intCast(@max(0, c.CFStringGetIntValue(id_text)));
+                    listed[listed_count] = id;
+                    listed_count += 1;
+                    const enabled = cf_integer(c.CFDictionaryGetValue(entry, name_enabled)) orelse 0;
+                    if (enabled == 0) continue;
+                    const value = c.CFDictionaryGetValue(entry, name_value);
+                    if (value == null or c.CFGetTypeID(value) != c.CFDictionaryGetTypeID()) continue;
+                    const parameters = c.CFDictionaryGetValue(value, name_parameters);
+                    if (parameters == null or c.CFGetTypeID(parameters) != c.CFArrayGetTypeID()) continue;
+                    if (c.CFArrayGetCount(parameters) < 3) continue;
+                    const keycode = cf_integer(c.CFArrayGetValueAtIndex(parameters, 1)) orelse continue;
+                    const flags = cf_integer(c.CFArrayGetValueAtIndex(parameters, 2)) orelse continue;
+                    // 65535 is no key: a shortcut that has been cleared.
+                    if (keycode < 0 or keycode >= 65535 or flags < 0) continue;
+                    if (count == out.len) break;
+                    out[count] = .{
+                        .id = id,
+                        .keycode = @intCast(keycode),
+                        .modifiers = config_module.modifiers_from_event_flags(@intCast(flags)),
+                    };
+                    count += 1;
+                }
+            }
+        }
+    }
+    for (config_module.system_shortcut_defaults) |default| {
+        if (std.mem.indexOfScalar(u32, listed[0..listed_count], default.id) != null) continue;
+        if (count == out.len) break;
+        out[count] = default;
+        count += 1;
+    }
+    return count;
+}
+
+/// Writes a line for every binding that macOS keeps for one of its own shortcuts.
+pub fn shortcut_conflicts_print(config: *const config_module.Config, text: *stdx.Text) u32 {
+    var shortcuts: [system_shortcuts_max]config_module.SystemShortcut = undefined;
+    const count = system_shortcuts_read(&shortcuts);
+    return config_module.shortcut_conflicts_print(config, shortcuts[0..count], text);
+}
+
+/// Such a hot key registers without an error and then never fires: the log says so.
+fn shortcut_conflicts_log() void {
+    var buffer: [8192]u8 = undefined;
+    var text = stdx.Text.init(&buffer);
+    if (shortcut_conflicts_print(&engine.config, &text) > 0) std.debug.print("{s}", .{text.slice()});
+}
+
+/// The configuration that tatami starts with: the user's file, or the built-in one when
+/// there is none or it has errors.
+pub fn config_effective() *const config_module.Config {
+    if (!config_read()) config_scratch.load_default();
+    return &config_scratch;
+}
+
 /// At start a missing or broken file means the built-in defaults. On reload a broken file
 /// changes nothing: the bindings that worked keep working.
 fn config_load(reload: bool) void {
@@ -1588,6 +1690,7 @@ fn config_load(reload: bool) void {
         hot_keys_register();
         event_publish("config_reloaded", null);
     }
+    shortcut_conflicts_log();
 }
 
 // Commands from the command line client.

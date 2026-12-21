@@ -57,6 +57,9 @@ pub const RuleAction = union(enum) {
     float,
     tile,
     sticky,
+    /// A call or meeting window: floats, out of the way on the display not in use, and
+    /// stays in view there whatever workspace shows.
+    call,
     ignore,
     /// Zero-based workspace index.
     workspace: u8,
@@ -149,6 +152,116 @@ pub fn chord_print(text: *stdx.Text, binding: *const Binding) void {
     const name = key_name(binding.keycode);
     if (name.len > 1 or name[0] != '?') return text.append(name);
     text.print("0x{x:0>2}", .{binding.keycode});
+}
+
+/// One of macOS's own keyboard shortcuts, from System Settings > Keyboard > Keyboard
+/// Shortcuts. While one is on, macOS acts on its keys before any application sees them:
+/// a hot key with the same keys registers without an error, and never fires.
+pub const SystemShortcut = struct {
+    /// Its number in the com.apple.symbolichotkeys preferences.
+    id: u32,
+    keycode: u16,
+    modifiers: Modifiers,
+};
+
+/// macOS keeps the modifiers of its shortcuts as NSEvent flags. Function and keypad flags
+/// come with the arrow keys and say nothing about what the user presses.
+pub fn modifiers_from_event_flags(flags: u64) Modifiers {
+    return .{
+        .shift = flags & (1 << 17) != 0,
+        .ctrl = flags & (1 << 18) != 0,
+        .alt = flags & (1 << 19) != 0,
+        .cmd = flags & (1 << 20) != 0,
+    };
+}
+
+/// The shortcuts that are on until someone turns them off, and that the preferences
+/// leave out until then. Only the ones a window manager is likely to want.
+pub const system_shortcut_defaults = [_]SystemShortcut{
+    .{ .id = 32, .keycode = 126, .modifiers = .{ .ctrl = true } },
+    .{ .id = 33, .keycode = 125, .modifiers = .{ .ctrl = true } },
+    .{ .id = 79, .keycode = 123, .modifiers = .{ .ctrl = true } },
+    .{ .id = 81, .keycode = 124, .modifiers = .{ .ctrl = true } },
+    .{ .id = 60, .keycode = 49, .modifiers = .{ .ctrl = true } },
+    .{ .id = 64, .keycode = 49, .modifiers = .{ .cmd = true } },
+    .{ .id = 28, .keycode = 20, .modifiers = .{ .cmd = true, .shift = true } },
+    .{ .id = 29, .keycode = 20, .modifiers = .{ .cmd = true, .ctrl = true, .shift = true } },
+    .{ .id = 30, .keycode = 21, .modifiers = .{ .cmd = true, .shift = true } },
+    .{ .id = 31, .keycode = 21, .modifiers = .{ .cmd = true, .ctrl = true, .shift = true } },
+    .{ .id = 184, .keycode = 23, .modifiers = .{ .cmd = true, .shift = true } },
+};
+
+/// What System Settings calls a shortcut, and the section it lists it under.
+pub fn system_shortcut_name(id: u32) []const u8 {
+    return switch (id) {
+        7 => "Keyboard: Move focus to the menu bar",
+        8 => "Keyboard: Move focus to the Dock",
+        9 => "Keyboard: Move focus to active or next window",
+        10 => "Keyboard: Move focus to window toolbar",
+        11 => "Keyboard: Move focus to floating window",
+        12 => "Keyboard: Turn keyboard access on or off",
+        13 => "Keyboard: Change the way Tab moves focus",
+        27 => "Keyboard: Move focus to next window",
+        28 => "Screenshots: Save picture of screen as a file",
+        29 => "Screenshots: Copy picture of screen to the clipboard",
+        30 => "Screenshots: Save picture of selected area as a file",
+        31 => "Screenshots: Copy picture of selected area to the clipboard",
+        32 => "Mission Control: Mission Control",
+        33 => "Mission Control: Application windows",
+        36 => "Mission Control: Show Desktop",
+        52 => "Launchpad & Dock: Turn Dock hiding on/off",
+        57 => "Keyboard: Move focus to status menus",
+        60 => "Input Sources: Select the previous input source",
+        61 => "Input Sources: Select next source in Input menu",
+        64 => "Spotlight: Show Spotlight search",
+        65 => "Spotlight: Show Finder search window",
+        79, 80 => "Mission Control: Move left a space",
+        81, 82 => "Mission Control: Move right a space",
+        98 => "App Shortcuts: Show Help menu",
+        118 => "Mission Control: Switch to Desktop 1",
+        119 => "Mission Control: Switch to Desktop 2",
+        120 => "Mission Control: Switch to Desktop 3",
+        121 => "Mission Control: Switch to Desktop 4",
+        122 => "Mission Control: Switch to Desktop 5",
+        123 => "Mission Control: Switch to Desktop 6",
+        124 => "Mission Control: Switch to Desktop 7",
+        125 => "Mission Control: Switch to Desktop 8",
+        126 => "Mission Control: Switch to Desktop 9",
+        127 => "Mission Control: Switch to Desktop 10",
+        160 => "Launchpad & Dock: Show Launchpad",
+        163 => "Mission Control: Show Notification Center",
+        175 => "Mission Control: Turn Do Not Disturb on/off",
+        184 => "Screenshots: Screenshot and recording options",
+        else => "a shortcut of macOS's own",
+    };
+}
+
+/// Writes a line for every binding whose keys are also one of macOS's shortcuts that are
+/// on, and returns how many there are. Bindings of every mode count: a mode's keys are
+/// registered while it is active.
+pub fn shortcut_conflicts_print(
+    config: *const Config,
+    shortcuts: []const SystemShortcut,
+    text: *stdx.Text,
+) u32 {
+    var count: u32 = 0;
+    for (config.bindings[0..config.bindings_count]) |*binding| {
+        const held = @as(u8, @bitCast(binding.modifiers));
+        for (shortcuts) |shortcut| {
+            if (shortcut.keycode != binding.keycode) continue;
+            if (@as(u8, @bitCast(shortcut.modifiers)) != held) continue;
+            text.append("tatami: ");
+            chord_print(text, binding);
+            text.print(
+                " never reaches tatami: macOS takes it for \"{s}\". Turn that off in" ++
+                    " System Settings > Keyboard > Keyboard Shortcuts, or bind another key.\n",
+                .{system_shortcut_name(shortcut.id)},
+            );
+            count += 1;
+            break;
+        }
+    }
+    return count;
 }
 
 pub fn key_name(code: u16) []const u8 {
@@ -565,6 +678,7 @@ fn parse_action(text: []const u8) LineError!RuleAction {
     if (std.mem.eql(u8, text, "float")) return .float;
     if (std.mem.eql(u8, text, "tile")) return .tile;
     if (std.mem.eql(u8, text, "sticky")) return .sticky;
+    if (std.mem.eql(u8, text, "call")) return .call;
     if (std.mem.eql(u8, text, "ignore")) return .ignore;
     const prefix = "workspace ";
     if (std.mem.startsWith(u8, text, prefix)) {
@@ -605,8 +719,8 @@ const testing = std.testing;
 test "the built-in configuration loads" {
     var config: Config = undefined;
     config.load_default();
-    try testing.expectEqual(@as(u32, 93), config.bindings_count);
-    try testing.expectEqual(@as(u32, 25), config.rules_count);
+    try testing.expectEqual(@as(u32, 94), config.bindings_count);
+    try testing.expectEqual(@as(u32, 27), config.rules_count);
     const left = config.binding_find(.{ .ctrl = true }, 123).?;
     try testing.expect(left.commands[0].workspace == .prev);
     const right = config.binding_find(.{ .ctrl = true }, 124).?;
@@ -800,4 +914,41 @@ test "a bad line that is very long is still reported, by its start" {
     try testing.expect(std.mem.indexOf(u8, report, "xxx...\nline 3: BadKey") != null);
     try testing.expect(report.len < 300);
     try testing.expect(!diagnostics.truncated);
+}
+
+test "a binding that macOS keeps for a shortcut of its own is named, with where to turn it off" {
+    var config: Config = undefined;
+    var buffer: [512]u8 = undefined;
+    var diagnostics = stdx.Text.init(&buffer);
+    const source =
+        \\bind ctrl-left : workspace prev
+        \\bind ctrl-right : workspace next
+        \\bind ctrl-shift-left : send prev --follow
+        \\bind mode:service cmd-space : mode main
+        \\bind alt-shift-semicolon : mode service
+    ;
+    try testing.expect(config.load(source, &diagnostics));
+    // As the preferences have them: Move left a space with the function flag of the arrow
+    // keys, turned off, and Spotlight on cmd-space.
+    const ctrl_fn: u64 = 0x840000;
+    const shortcuts = [_]SystemShortcut{
+        .{ .id = 81, .keycode = 124, .modifiers = modifiers_from_event_flags(ctrl_fn) },
+        .{ .id = 64, .keycode = 49, .modifiers = modifiers_from_event_flags(0x100000) },
+    };
+    var out_buffer: [1024]u8 = undefined;
+    var text = stdx.Text.init(&out_buffer);
+    try testing.expectEqual(@as(u32, 2), shortcut_conflicts_print(&config, &shortcuts, &text));
+    try testing.expectEqualStrings(
+        "tatami: ctrl-right never reaches tatami: macOS takes it for \"Mission Control:" ++
+            " Move right a space\". Turn that off in System Settings > Keyboard > Keyboard" ++
+            " Shortcuts, or bind another key.\n" ++
+            "tatami: cmd-space never reaches tatami: macOS takes it for \"Spotlight: Show" ++
+            " Spotlight search\". Turn that off in System Settings > Keyboard > Keyboard" ++
+            " Shortcuts, or bind another key.\n",
+        text.slice(),
+    );
+    const shift: Modifiers = modifiers_from_event_flags(0x860000);
+    try testing.expect(shift.ctrl and shift.shift and !shift.alt and !shift.cmd);
+    text = stdx.Text.init(&out_buffer);
+    try testing.expectEqual(@as(u32, 0), shortcut_conflicts_print(&config, &.{}, &text));
 }

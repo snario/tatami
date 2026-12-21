@@ -260,6 +260,14 @@ fn check() c_int {
     } else {
         out("secure input: off\n", .{});
     }
+    var conflicts_buffer: [8192]u8 = undefined;
+    var conflicts = stdx.Text.init(&conflicts_buffer);
+    const config_used = shell.config_effective();
+    if (shell.shortcut_conflicts_print(config_used, &conflicts) == 0) {
+        out("macOS shortcuts: none takes a key tatami binds\n", .{});
+    } else {
+        out("macOS shortcuts: these bindings never reach tatami\n{s}", .{conflicts.slice()});
+    }
     out("manager: ", .{});
     if (ipc.ask("query stats")) |stats| {
         _ = c.write(1, stats.ptr, stats.len);

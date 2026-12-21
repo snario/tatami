@@ -46,6 +46,12 @@ pub extern "c" fn CFArrayGetValueAtIndex(array: Ref, index: CFIndex) Ref;
 pub extern "c" fn CFBooleanGetValue(boolean: Ref) Boolean;
 pub extern "c" fn CFNumberGetValue(number: Ref, number_type: CFIndex, out: *anyopaque) Boolean;
 pub extern "c" fn CFDictionaryGetValue(dictionary: Ref, key: Ref) Ref;
+pub extern "c" fn CFDictionaryGetTypeID() usize;
+pub extern "c" fn CFNumberGetTypeID() usize;
+pub extern "c" fn CFDictionaryGetCount(dictionary: Ref) CFIndex;
+pub extern "c" fn CFDictionaryGetKeysAndValues(dictionary: Ref, keys: [*]Ref, values: [*]Ref) void;
+pub extern "c" fn CFStringGetIntValue(string: Ref) i32;
+pub extern "c" fn CFPreferencesCopyAppValue(key: Ref, application: Ref) Ref;
 pub extern "c" fn CGSessionCopyCurrentDictionary() Ref;
 pub extern "c" fn IORegistryGetRootEntry(main_port: u32) u32;
 pub extern "c" fn IORegistryEntryCreateCFProperty(
