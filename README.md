@@ -1,3 +1,5 @@
+<img src="assets/tatami.png" width="128" alt="tatami icon">
+
 # tatami
 
 A tiling window manager for macOS, written from scratch in Zig. No dependencies: the only

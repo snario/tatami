@@ -33,6 +33,18 @@ if [ -n "$identity" ]; then
 else
     echo "not signed: the Accessibility permission will not survive the next build"
 fi
+# A bare binary has no bundle to carry an icon, so macOS shows a blank one wherever it
+# lists tatami (Control Center's privacy indicator, the Accessibility list). Attach
+# tatami's icon to the file itself. This goes after signing: the icon lives in the file's
+# extended attributes, which codesign would refuse to sign over.
+osascript -l JavaScript - "$PWD/assets/tatami.icns" "$bin.new" >/dev/null 2>&1 <<'JXA' \
+    || echo "could not set the icon; tatami works without it"
+function run(argv) {
+    ObjC.import("AppKit");
+    const image = $.NSImage.alloc.initWithContentsOfFile(argv[0]);
+    if (!$.NSWorkspace.sharedWorkspace.setIconForFileOptions(image, argv[1], 0)) throw "setIcon";
+}
+JXA
 mv -f "$bin.new" "$bin"
 
 # A plist that already starts this binary is left as it is: something else, such as a
