@@ -25,11 +25,11 @@ run: build
 
 # Build, copy to ~/.local/bin, and load the launchd agent
 install: $(ZIG)
-	./scripts/install.sh
+	sh ./scripts/install.sh
 
 # Stop tatami, restore parked windows, and remove launchd agent & binary
 uninstall:
-	./scripts/uninstall.sh
+	sh ./scripts/uninstall.sh
 
 # Remove build artifacts and cache
 clean:

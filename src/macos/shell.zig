@@ -1768,7 +1768,9 @@ fn accessibility_wait() noreturn {
         std.debug.print(
             "tatami: waiting for the Accessibility permission. Grant it to tatami, or to\n" ++
                 "the program that starts it, in System Settings > Privacy & Security >\n" ++
-                "Accessibility.\n",
+                "System & App Protection Override (macOS 27.3 and later) or Accessibility\n" ++
+                "(earlier): click +, press cmd-shift-g and give ~/.local/bin/tatami. On\n" ++
+                "macOS 26.1 and later the list does not show a program that is not an app.\n",
             .{},
         );
         _ = c.setenv(waiting_variable, "1", 1);

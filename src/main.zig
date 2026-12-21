@@ -231,7 +231,8 @@ fn crashed(number: c_int) callconv(.c) void {
 fn trusted_or_explain() bool {
     if (c.AXIsProcessTrusted() != 0) return true;
     out("no Accessibility permission for this process. Grant it to the program that runs\n" ++
-        "tatami in System Settings > Privacy & Security > Accessibility.\n", .{});
+        "tatami in System Settings > Privacy & Security > System & App Protection Override\n" ++
+        "(macOS 27.3 and later) or Accessibility (earlier).\n", .{});
     return false;
 }
 

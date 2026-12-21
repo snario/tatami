@@ -44,31 +44,61 @@ Go back:
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.nix-community.home.aerospace.plist
 ```
 
-The terminal that starts tatami needs Accessibility permission (System Settings > Privacy &
-Security > Accessibility).
+The terminal that starts tatami needs the permission to control other apps: see "The
+permission" below for where it is on each version of macOS.
 
 ## Run at login
 
 ```sh
-./scripts/install.sh      # build, copy to ~/.local/bin/tatami, load the launchd agent
-./scripts/uninstall.sh    # stop it, bring parked windows back, remove both
+make install              # or ./scripts/install.sh: build, sign, install, start at login
+make uninstall            # stop it, bring parked windows back, remove it
 ```
 
-The first start asks for the Accessibility permission and waits; once tatami is allowed
-in System Settings > Privacy & Security > Accessibility it starts by itself within a few
-seconds. If it does not, `launchctl kickstart -k gui/$(id -u)/xyz.gakonst.tatami` starts
-it over. The log is
-`~/Library/Logs/tatami.log`.
+No sudo: tatami runs as you, from `~/.local/bin/tatami`, started by a launchd agent. The
+install builds and signs the new binary before it stops the running tatami, so a build
+that fails leaves the old one running. The log is `~/Library/Logs/tatami.log`.
+
+### The permission
+
+tatami moves other applications' windows, which macOS allows only to a program that has
+been given the permission for it:
+
+- macOS 27.3 and later: System Settings > Privacy & Security > **System & App Protection
+  Override**. The list called Accessibility there is only for assistive technologies such
+  as screen readers, and has no + button.
+- Earlier versions: System Settings > Privacy & Security > **Accessibility**.
+
+When tatami waits for it, `make install` says so, opens System Settings and shows the
+binary in Finder: drag it into the list, or click + and press cmd-shift-g, then give
+`~/.local/bin/tatami`. macOS 27.3 may ask whether tatami can control every app or only
+some, and whether to ask each time: choose every app, at any time. tatami moves every
+window, and a question on each move would stop it working.
+
+From macOS 26.1 on, the list does not show a program that is not an app bundle, even
+once it has the permission. tatami is such a program. Do not wait for it to appear: the
+log says `tatami: Accessibility granted` a few seconds later, and tatami starts by itself.
+If it does not, `launchctl kickstart -k gui/$(id -u)/xyz.gakonst.tatami` starts it over.
+
+### Keeping the permission across builds
+
+macOS gives the permission to a signature, and an unsigned build is a new one every time.
+So `make install` signs tatami. It uses, in order, `TATAMI_SIGN_IDENTITY`, the identity
+named in `~/.config/tatami/sign-identity`, or one it makes the first time: a self-signed
+certificate called "tatami local signing" in the login keychain, good only for signing
+code on this Mac ([scripts/signing.sh](../scripts/signing.sh)). The first signed build
+needs the permission once more; every build after it keeps it. macOS may ask once whether
+codesign can use the key: choose Always Allow.
+
+### Afterwards
 
 - After a crash launchd starts it again, once parked windows are back on screen. After
   `tatami quit` it stays stopped until
   `launchctl kickstart gui/$(id -u)/xyz.gakonst.tatami`.
-- The permission belongs to a signature. An unsigned build is a new one every time: macOS
-  then lists tatami as allowed and still refuses it, until it is removed from the list
-  and allowed again. To keep the permission across builds, name one of your code signing
-  identities (`security find-identity -v -p codesigning`) in
-  `~/.config/tatami/sign-identity` or `TATAMI_SIGN_IDENTITY`; `install.sh` then signs the
-  binary with it.
+- If windows are left off screen with nothing running, `~/.local/bin/tatami rescue`
+  brings them back.
+- `tatami check` lists bindings that macOS keeps for shortcuts of its own, such as
+  ctrl-left and ctrl-right while Mission Control's "Move left/right a space" are on.
+  Turn those off in System Settings > Keyboard > Keyboard Shortcuts, or bind other keys.
 
 ## Run at login (home-manager)
 

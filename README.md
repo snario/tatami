@@ -67,8 +67,15 @@ Apple Silicon and Intel macOS.
 ## Install
 
 ```sh
-./scripts/install.sh    # starts at login; see docs/INSTALL.md (or: make install / make uninstall)
+make install      # build, sign, install and start at login; no sudo
+make uninstall
 ```
+
+The first install asks for the permission to control other apps, and opens System
+Settings where it is: Privacy & Security > System & App Protection Override on macOS 27.3
+and later, Accessibility before. From macOS 26.1 tatami does not show in that list once
+allowed; the log says when it has the permission. Builds are signed, so later installs
+keep it. [docs/INSTALL.md](docs/INSTALL.md) has the details.
 
 ## Use
 

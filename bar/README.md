@@ -20,7 +20,8 @@ to tatami only through the command line (`tatami events --json` and `tatami quer
 ```
 
 The bar works without any permission. Clicking a menu-bar app in it needs Accessibility
-(System Settings › Privacy & Security › Accessibility), which keeps across rebuilds only
+(System Settings › Privacy & Security › System & App Protection Override from macOS 27.3,
+Accessibility before), which keeps across rebuilds only
 when the binary is signed, as for tatami (see [docs/INSTALL.md](../docs/INSTALL.md)).
 
 ## Configure
