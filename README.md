@@ -98,6 +98,12 @@ switch workspace and option-shift-N to send a window there.
 Keys are named as in skhd (`return`, `pageup`, `f13`, `kp5`, ...), and any key can be
 given by its code: `bind alt-0x32 : ...`. A hot key that macOS refuses is named in the log.
 
+A key that macOS keeps for a shortcut of its own never reaches tatami, and nothing is
+logged: the hot key registers, but macOS acts on the key first. ctrl-left and ctrl-right,
+which the built-in configuration binds to the previous and next workspace on the display,
+are Mission Control's "Move left a space" and "Move right a space" until those are turned
+off in System Settings > Keyboard > Keyboard Shortcuts > Mission Control.
+
 Binding modes work as in AeroSpace: `bind mode:<name> <chord> : <command>` binds a key only
 while that mode is active, and `mode <name>` switches (also `tatami mode main` from the
 CLI). The default has AeroSpace's service mode on option-shift-; with esc, backspace
