@@ -8,8 +8,9 @@ to tatami only through the command line (`tatami events --json` and `tatami quer
   the focused window's title.
 - Right: menu-bar apps of your choice, tray plugins (Tailscale, sound output), the battery
   and the clock.
-- Hover anywhere but a workspace or an icon and the bar fades out to show the real menu
-  bar; move away and it comes back. Hidden while the focused window is native fullscreen.
+- Push the pointer to the top edge of the screen and the bar steps aside at once to show
+  the real menu bar, as macOS does; resting anywhere on the bar but a workspace or an icon
+  does the same. Move down and away and it comes back. Hidden while the focused window is native fullscreen.
 - Redraws on every tatami event, so a workspace switch shows at once.
 
 ## Install
