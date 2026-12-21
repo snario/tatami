@@ -605,8 +605,12 @@ const testing = std.testing;
 test "the built-in configuration loads" {
     var config: Config = undefined;
     config.load_default();
-    try testing.expectEqual(@as(u32, 91), config.bindings_count);
+    try testing.expectEqual(@as(u32, 93), config.bindings_count);
     try testing.expectEqual(@as(u32, 25), config.rules_count);
+    const left = config.binding_find(.{ .ctrl = true }, 123).?;
+    try testing.expect(left.commands[0].workspace == .prev);
+    const right = config.binding_find(.{ .ctrl = true }, 124).?;
+    try testing.expect(right.commands[0].workspace == .next);
     const service = config.mode_find("service").?;
     const enter = config.binding_find(.{ .alt = true, .shift = true }, 41).?;
     try testing.expectEqualStrings("service", config.strings.get(enter.commands[0].mode));
