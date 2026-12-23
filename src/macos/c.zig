@@ -361,6 +361,7 @@ pub extern "c" fn write(fd: c_int, buffer: [*]const u8, count: usize) isize;
 pub extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
 pub extern "c" fn close(fd: c_int) c_int;
 pub extern "c" fn unlink(path: [*:0]const u8) c_int;
+pub extern "c" fn mkdir(path: [*:0]const u8, mode: u16) c_int;
 pub extern "c" fn pipe(fds: *[2]c_int) c_int;
 pub extern "c" fn fork() c_int;
 pub extern "c" fn setsid() c_int;

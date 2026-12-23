@@ -1389,6 +1389,81 @@ test "a reload that pins the shown workspace elsewhere moves it" {
     try testing.expect(engine.workspace_visible(0));
 }
 
+fn monitor_of_display(display: u32) u8 {
+    for (engine.monitors[0..engine.monitors_count], 0..) |*monitor, index| {
+        if (monitor.display == display) return @intCast(index);
+    }
+    unreachable;
+}
+
+test "each set of displays gets back where its workspaces were, as at two desks" {
+    const os = boot("pin 1-5 main\npin 6-9 other");
+    // At the first desk, the laptop (display 1) and one external display (display 2).
+    os.monitors_set(1);
+    os.settle();
+    os.command_run("workspace 3");
+    const app = os.app_launch("Zed", "dev.zed.Zed");
+    const a = open(os, app, .{});
+    os.settle();
+    // Workspace 3 goes to the external display there.
+    os.command_run("move-workspace 2");
+    os.settle();
+    try testing.expectEqual(monitor_of_display(2), engine.workspace_monitor(2));
+    // At the second desk, a third display (display 3) on the left: workspace 3 goes to it.
+    os.monitors_set(3);
+    os.settle();
+    os.command_run("move-workspace 1");
+    os.settle();
+    try testing.expectEqual(monitor_of_display(3), engine.workspace_monitor(2));
+    // Back at the first desk, workspace 3 is on the external display again, not on the
+    // laptop, though the display it was on last is gone. Its window shows there.
+    os.monitors_set(1);
+    os.settle();
+    try testing.expectEqual(monitor_of_display(2), engine.workspace_monitor(2));
+    try testing.expectEqual(@as(u8, 2), engine.monitors[monitor_of_display(2)].workspace);
+    try testing.expect(engine.monitors[monitor_of_display(2)].visible.overlap(frame_of(a), .x) > 0);
+    // And at the second desk, on display 3 again.
+    os.monitors_set(3);
+    os.settle();
+    try testing.expectEqual(monitor_of_display(3), engine.workspace_monitor(2));
+    // With the laptop alone in between, and another workspace in use there, the displays
+    // that come back show what they showed: display 3 shows workspace 3.
+    os.monitors_set(0);
+    os.command_run("workspace 1");
+    os.settle();
+    try testing.expect(engine.workspace_visible(0));
+    os.monitors_set(3);
+    os.settle();
+    try testing.expectEqual(@as(u8, 2), engine.monitors[monitor_of_display(3)].workspace);
+    try testing.expectEqual(@as(u8, 0), engine.monitors[monitor_of_display(1)].workspace);
+    // Another window manager that starts with what this one wrote down, as after a
+    // reboot, puts workspace 3 on display 3 when that set of displays is there.
+    var list: [engine_module.setups_max]engine_module.SetupMemory = undefined;
+    const count = engine.setups_remember(&list);
+    try testing.expect(count >= 3);
+    const again = boot("pin 1-5 main\npin 6-9 other");
+    again.inject(.{ .setups_remembered = list[0..count] });
+    try testing.expectEqual(engine.main_monitor(), engine.workspace_monitor(2));
+    again.monitors_set(3);
+    again.settle();
+    try testing.expectEqual(monitor_of_display(3), engine.workspace_monitor(2));
+    try testing.expectEqual(@as(u8, 2), engine.monitors[monitor_of_display(3)].workspace);
+}
+
+test "a set of displays that was never seen keeps the arrangement there is" {
+    const os = boot("pin 1-5 main\npin 6-9 other");
+    os.monitors_set(1);
+    os.settle();
+    os.command_run("workspace 7");
+    os.settle();
+    const shown = engine.monitors[monitor_of_display(2)].workspace;
+    try testing.expectEqual(@as(u8, 6), shown);
+    // The external display goes to the other side: the same set, nothing is restored.
+    os.monitors_set(2);
+    os.settle();
+    try testing.expectEqual(@as(u8, 6), engine.monitors[monitor_of_display(2)].workspace);
+}
+
 test "move-workspace takes a workspace and its number to another monitor, past its pin" {
     const os = boot("pin 1-5 main\npin 6-9 other");
     os.monitors_set(1);

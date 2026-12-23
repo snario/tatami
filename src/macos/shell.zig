@@ -1820,6 +1820,7 @@ fn state_path(buffer: []u8, suffix: []const u8) [*:0]const u8 {
 /// Writes the state file when its content changed. It is replaced in one step, so that a
 /// reader never sees half of it.
 fn state_write() void {
+    setups_write();
     state_dirty_at_ms = 0;
     state_revision = engine.revision;
     var bytes: [state_module.bytes_max]u8 = undefined;
@@ -1850,6 +1851,77 @@ fn state_write() void {
     }
     @memcpy(state_written[0..content.len], content);
     state_written_len = content.len;
+}
+
+// How the workspaces were spread over each set of displays is kept where it outlives a
+// reboot, so that a laptop that goes from one desk to another finds each desk as it left
+// it: ~/.local/state/tatami/setups.
+
+var setups_written: [state_module.setups_bytes_max]u8 = undefined;
+var setups_written_len: usize = 0;
+
+/// The path of the setups file, or of a folder on the way to it: the first `parts` of
+/// .local, state, tatami and setups, with the suffix. Nothing without a home.
+fn setups_path(buffer: []u8, parts: usize, suffix: []const u8) ?[*:0]const u8 {
+    const home = c.getenv("HOME") orelse return null;
+    const names = [_][]const u8{ "/.local", "/state", "/tatami", "/setups" };
+    var text = stdx.Text.init(buffer);
+    text.append(std.mem.span(home));
+    for (names[0..parts]) |name| text.append(name);
+    text.print("{s}\x00", .{suffix});
+    if (text.truncated) return null;
+    return @ptrCast(buffer.ptr);
+}
+
+fn setups_write() void {
+    var bytes: [state_module.setups_bytes_max]u8 = undefined;
+    var text = stdx.Text.init(&bytes);
+    state_module.setups_print(&text, &engine);
+    const content = text.slice();
+    if (content.len == 0 or text.truncated) return;
+    if (std.mem.eql(u8, content, setups_written[0..setups_written_len])) return;
+    var buffer: [1024]u8 = undefined;
+    var parts: usize = 1;
+    while (parts < 4) : (parts += 1) {
+        const folder = setups_path(&buffer, parts, "") orelse return;
+        _ = c.mkdir(folder, 0o700);
+    }
+    var draft_buffer: [1024]u8 = undefined;
+    const draft = setups_path(&draft_buffer, 4, ".new") orelse return;
+    const path = setups_path(&buffer, 4, "") orelse return;
+    _ = c.unlink(draft);
+    const flags = c.o_wronly | c.o_creat | c.o_excl | c.o_nofollow;
+    const fd = c.open(draft, flags, @as(c_int, 0o600));
+    if (fd < 0) return;
+    const wrote = c.write(fd, content.ptr, content.len);
+    _ = c.close(fd);
+    if (wrote != @as(isize, @intCast(content.len)) or c.rename(draft, path) != 0) {
+        _ = c.unlink(draft);
+        return;
+    }
+    @memcpy(setups_written[0..content.len], content);
+    setups_written_len = content.len;
+}
+
+/// Tells the engine how the workspaces were spread over each set of displays, before it
+/// hears which displays there are.
+fn setups_read() void {
+    var buffer: [1024]u8 = undefined;
+    const path = setups_path(&buffer, 4, "") orelse return;
+    const fd = c.open(path, c.o_nofollow | c.o_nonblock);
+    if (fd < 0) return;
+    defer _ = c.close(fd);
+    var bytes: [state_module.setups_bytes_max]u8 = undefined;
+    var len: usize = 0;
+    while (len < bytes.len) {
+        const got = c.read(fd, bytes[len..].ptr, bytes.len - len);
+        if (got <= 0) break;
+        len += @intCast(got);
+    }
+    var setups: state_module.Setups = .{};
+    state_module.setups_parse(bytes[0..len], &setups);
+    log("setups: {d}", .{setups.count});
+    dispatch(.{ .setups_remembered = setups.slice() });
 }
 
 /// Reads what the tatami that ran before this one left behind, and tells the engine
@@ -1950,6 +2022,7 @@ pub fn run() noreturn {
     // it, as under nohup, which is told by the signal being ignored already.
     if (c.signal(1, @intFromPtr(&signal_quit)) == c.sig_ign) _ = c.signal(1, c.sig_ign);
     for (&probes) |*probe| probe.* = .{};
+    setups_read();
     monitors_refresh();
     state_read();
     apps_adopt();

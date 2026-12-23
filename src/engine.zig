@@ -31,6 +31,8 @@ pub const windows_max: u32 = 256;
 pub const apps_max: u32 = 128;
 pub const workspaces_max: u32 = 16;
 pub const monitors_max: u32 = 8;
+/// How many sets of displays the workspaces are remembered for.
+pub const setups_max: u32 = 8;
 pub const effects_max: u32 = 1024;
 pub const focus_pending_max: u32 = 8;
 pub const title_max: u32 = 96;
@@ -131,6 +133,28 @@ pub const WorkspaceMemory = struct {
     label: command.Label = .{},
 };
 
+/// Where a workspace was, the last time a set of displays was what there was.
+pub const SetupWorkspace = struct {
+    /// The display it lived on, 0 for none in particular.
+    display: u32 = 0,
+    /// It was moved there by move-workspace, past its pin.
+    moved: bool = false,
+    /// A display was showing it.
+    shown: bool = false,
+};
+
+/// How the workspaces were spread over one set of displays, the last time those were the
+/// displays there were: when the same set comes back, so does the arrangement. A laptop
+/// on two desks gets the arrangement of each desk back. Kept across reboots, and none of
+/// it is trusted: the displays it names may be gone for good.
+pub const SetupMemory = struct {
+    /// Which displays: the same set gives the same key, in whatever order. Never 0.
+    key: u64,
+    /// When the set was last there: the oldest one makes room for a new one.
+    seq: u64,
+    workspaces: [workspaces_max]SetupWorkspace,
+};
+
 /// What the window manager that ran before this one knew about a window. Every field
 /// but the label is a number or a flag, and none is trusted.
 pub const WindowMemory = struct {
@@ -204,6 +228,9 @@ pub const Event = union(enum) {
     /// that is then reported as already open, with the same id and process, is as it
     /// was left.
     windows_remembered: []const WindowMemory,
+    /// The arrangements remembered for sets of displays, sent before the displays are
+    /// reported at startup.
+    setups_remembered: []const SetupMemory,
     tick,
 };
 
@@ -508,6 +535,11 @@ pub const Engine = struct {
     undo_staged: bool,
     layouts: [layouts_max]SavedLayout,
     layouts_count: u32,
+    /// How the workspaces were spread over each set of displays that was there before.
+    setups: [setups_max]SetupMemory,
+    setups_count: u32,
+    /// Counts the changes of the set of displays, to tell which setup is the oldest.
+    setup_seq: u64,
 
     pub fn init(engine: *Engine, config: *const Config) void {
         engine.config = config.*;
@@ -544,6 +576,8 @@ pub const Engine = struct {
         engine.undo_count = 0;
         engine.undo_staged = false;
         engine.layouts_count = 0;
+        engine.setups_count = 0;
+        engine.setup_seq = 0;
     }
 
     /// Swaps in a new configuration. Existing windows keep their mode; rules only apply to
@@ -645,6 +679,7 @@ pub const Engine = struct {
             .command => |cmd| engine.on_command(cmd),
             .workspaces_remembered => |list| engine.on_workspaces_remembered(list),
             .windows_remembered => |list| engine.on_windows_remembered(list),
+            .setups_remembered => |list| engine.on_setups_remembered(list),
             .adoption => |phase| engine.on_adoption(phase),
             .tick => engine.on_tick(),
         }
@@ -860,6 +895,8 @@ pub const Engine = struct {
     fn on_monitors_changed(engine: *Engine, reported: []const MonitorInfo) void {
         // More displays than are followed: the ones past the limit are left alone.
         const list = reported[0..@min(reported.len, monitors_max)];
+        // The set of displays that is going away keeps its arrangement for when it is back.
+        if (engine.monitors_count > 0) engine.setup_save(engine.monitors[0..engine.monitors_count]);
         engine.shown_remember();
         if (list.len == 0) {
             // Every display is asleep. Keep all state; it comes back with the displays.
@@ -876,6 +913,11 @@ pub const Engine = struct {
         for (list) |info| engine.monitor_insert_sorted(info);
         assert(engine.monitors_count == list.len);
         engine.displays_renumber(old[0..old_count]);
+        // Another set of displays than before, or the first one: the workspaces go where
+        // they were the last time this set was there.
+        const setup_key_now = setup_key(engine.monitors[0..engine.monitors_count]);
+        const setup_changed = old_count == 0 or setup_key(old[0..old_count]) != setup_key_now;
+        const setup = if (setup_changed) engine.setup_restore(setup_key_now) else null;
         const focused_display = if (old_count > 0) old[engine.focused_monitor].display else 0;
         const recent_display = if (old_count > 0) old[engine.recent_monitor].display else 0;
         // Monitors keep the workspace they were showing when that is still theirs.
@@ -887,6 +929,9 @@ pub const Engine = struct {
                 }
             }
         }
+        // A display that was not there shows what it showed the last time this set of
+        // displays was there.
+        if (setup) |memory| engine.setup_shown(&memory);
         // The first displays there are show what a window manager before this one left
         // showing, if it left word while every display was asleep.
         if (old_count == 0) engine.shown_restore();
@@ -954,6 +999,127 @@ pub const Engine = struct {
             if (monitor.display == display) return true;
         }
         return false;
+    }
+
+    /// Which set of displays this is, whatever their order: the same displays give the
+    /// same key.
+    fn setup_key(monitors: []const Monitor) u64 {
+        var key: u64 = 0;
+        for (monitors) |*monitor| key +%= display_mix(monitor.display);
+        return key | 1;
+    }
+
+    fn display_mix(display: u32) u64 {
+        var x: u64 = @as(u64, display) +% 0x9e3779b97f4a7c15;
+        x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
+        x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
+        return x ^ (x >> 31);
+    }
+
+    /// The arrangement of the workspaces over these displays as it is now.
+    fn setup_capture(engine: *const Engine, monitors: []const Monitor, seq: u64) SetupMemory {
+        var memory: SetupMemory = .{ .key = setup_key(monitors), .seq = seq, .workspaces = undefined };
+        for (&memory.workspaces, &engine.workspaces, 0..) |*entry, *workspace, index| {
+            var shown = false;
+            for (monitors) |*monitor| shown = shown or monitor.workspace == index;
+            entry.* = .{ .display = workspace.display, .moved = workspace.moved, .shown = shown };
+        }
+        return memory;
+    }
+
+    fn setup_find(engine: *Engine, key: u64) ?*SetupMemory {
+        for (engine.setups[0..engine.setups_count]) |*memory| {
+            if (memory.key == key) return memory;
+        }
+        return null;
+    }
+
+    /// Notes how the workspaces are spread over these displays, in place of what was
+    /// noted for them before. The set that was there longest ago makes room.
+    fn setup_save(engine: *Engine, monitors: []const Monitor) void {
+        assert(monitors.len > 0);
+        engine.setup_seq += 1;
+        const memory = engine.setup_capture(monitors, engine.setup_seq);
+        const slot = engine.setup_find(memory.key) orelse slot: {
+            if (engine.setups_count < setups_max) {
+                engine.setups_count += 1;
+                break :slot &engine.setups[engine.setups_count - 1];
+            }
+            var oldest = &engine.setups[0];
+            for (engine.setups[1..engine.setups_count]) |*other| {
+                if (other.seq < oldest.seq) oldest = other;
+            }
+            break :slot oldest;
+        };
+        slot.* = memory;
+    }
+
+    /// Puts every workspace back on the display it lived on the last time this set of
+    /// displays was there. Returns what was remembered, for the displays to show.
+    fn setup_restore(engine: *Engine, key: u64) ?SetupMemory {
+        const memory = (engine.setup_find(key) orelse return null).*;
+        for (&engine.workspaces, &memory.workspaces) |*workspace, *entry| {
+            if (entry.display == 0) continue;
+            workspace.display = entry.display;
+            workspace.moved = entry.moved;
+        }
+        return memory;
+    }
+
+    /// Every display that shows nothing yet shows the workspace it showed the last time
+    /// this set of displays was there, if that one still lives on it.
+    fn setup_shown(engine: *Engine, memory: *const SetupMemory) void {
+        for (engine.monitors[0..engine.monitors_count], 0..) |*monitor, index| {
+            if (monitor.workspace != workspace_none) continue;
+            for (memory.workspaces, 0..) |entry, workspace| {
+                if (!entry.shown) continue;
+                if (engine.workspace_shown_anywhere(@intCast(workspace))) continue;
+                if (engine.workspace_monitor(@intCast(workspace)) != index) continue;
+                monitor.workspace = @intCast(workspace);
+                break;
+            }
+        }
+    }
+
+    /// Takes over the arrangements remembered for sets of displays, before any display
+    /// is reported.
+    fn on_setups_remembered(engine: *Engine, list: []const SetupMemory) void {
+        engine.setups_count = 0;
+        for (list) |memory| {
+            if (engine.setups_count == setups_max) break;
+            if (memory.key == 0) continue;
+            if (engine.setup_find(memory.key) != null) continue;
+            engine.setups[engine.setups_count] = memory;
+            engine.setups_count += 1;
+            engine.setup_seq = @max(engine.setup_seq, memory.seq);
+        }
+    }
+
+    /// What to write down about the sets of displays, with the one there is now as it is
+    /// now. Returns how many entries there are.
+    pub fn setups_remember(engine: *const Engine, out: *[setups_max]SetupMemory) u32 {
+        var count = engine.setups_count;
+        @memcpy(out[0..count], engine.setups[0..count]);
+        const known = engine.monitors_known();
+        if (known.len == 0) return count;
+        const now = engine.setup_capture(known, engine.setup_seq + 1);
+        for (out[0..count]) |*memory| {
+            if (memory.key != now.key) continue;
+            memory.* = now;
+            return count;
+        }
+        if (count < setups_max) {
+            count += 1;
+        } else {
+            // The oldest makes room, as it would at the next change of displays.
+            var oldest: u32 = 0;
+            for (out[0..count], 0..) |*memory, index| {
+                if (memory.seq < out[oldest].seq) oldest = @intCast(index);
+            }
+            out[oldest] = out[count - 1];
+        }
+        out[count - 1] = now;
+        return count;
     }
 
     /// The workspace an adopted window was on when the last window manager quit.

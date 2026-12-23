@@ -150,7 +150,104 @@ fn label_parse(fields: anytype) ?Label {
     return Label.parse(field);
 }
 
+// The setups file: how the workspaces were spread over each set of displays there was,
+// kept where it outlives a reboot. One line per set: its key, its age, and for every
+// workspace its display and whether it was moved there and showing.
+
+const SetupMemory = engine_module.SetupMemory;
+const setups_header = "tatami-setups 1";
+pub const setups_bytes_max: usize = 16 * 1024;
+
+pub const Setups = struct {
+    list: [engine_module.setups_max]SetupMemory = undefined,
+    count: u32 = 0,
+
+    pub fn slice(setups: *const Setups) []const SetupMemory {
+        return setups.list[0..setups.count];
+    }
+};
+
+pub fn setups_print(text: *stdx.Text, engine: *const Engine) void {
+    var list: [engine_module.setups_max]SetupMemory = undefined;
+    const count = engine.setups_remember(&list);
+    if (count == 0) return;
+    text.append(setups_header ++ "\n");
+    for (list[0..count]) |memory| {
+        text.print("setup {d} {d}", .{ memory.key, memory.seq });
+        for (memory.workspaces) |entry| {
+            text.print(" {d} {d} {d}", .{
+                entry.display, @intFromBool(entry.moved), @intFromBool(entry.shown),
+            });
+        }
+        text.append("\n");
+    }
+}
+
+pub fn setups_parse(bytes: []const u8, setups: *Setups) void {
+    setups.count = 0;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    const first = lines.next() orelse return;
+    if (!std.mem.eql(u8, first, setups_header)) return;
+    while (lines.next()) |line| {
+        if (lines.peek() == null) break;
+        if (setups.count == setups.list.len) return;
+        const memory = setup_parse(line) orelse continue;
+        setups.list[setups.count] = memory;
+        setups.count += 1;
+    }
+}
+
+fn setup_parse(line: []const u8) ?SetupMemory {
+    var fields = std.mem.splitScalar(u8, line, ' ');
+    const word = fields.next() orelse return null;
+    if (!std.mem.eql(u8, word, "setup")) return null;
+    var memory: SetupMemory = .{
+        .key = number_parse(u64, &fields) orelse return null,
+        .seq = number_parse(u64, &fields) orelse return null,
+        .workspaces = undefined,
+    };
+    if (memory.key == 0) return null;
+    for (&memory.workspaces) |*entry| {
+        entry.* = .{
+            .display = number_parse(u32, &fields) orelse return null,
+            .moved = (number_parse(u1, &fields) orelse return null) == 1,
+            .shown = (number_parse(u1, &fields) orelse return null) == 1,
+        };
+    }
+    if (fields.next() != null) return null;
+    return memory;
+}
+
 const testing = std.testing;
+
+test "the setups file is read back as it was written, and nonsense lines are skipped" {
+    var buffer: [setups_bytes_max]u8 = undefined;
+    var text = stdx.Text.init(&buffer);
+    text.append(setups_header ++ "\n");
+    var memory: SetupMemory = .{ .key = 77, .seq = 3, .workspaces = @splat(.{}) };
+    memory.workspaces[2] = .{ .display = 9, .moved = true, .shown = true };
+    memory.workspaces[5] = .{ .display = 4, .moved = false, .shown = false };
+    text.print("setup {d} {d}", .{ memory.key, memory.seq });
+    for (memory.workspaces) |entry| {
+        text.print(" {d} {d} {d}", .{ entry.display, @intFromBool(entry.moved), @intFromBool(entry.shown) });
+    }
+    text.append("\nsetup 0 1 2\nsetup 5 5 1 1\nbogus\n");
+    var setups: Setups = .{};
+    setups_parse(text.slice(), &setups);
+    try testing.expectEqual(@as(u32, 1), setups.count);
+    try testing.expectEqual(@as(u64, 77), setups.list[0].key);
+    try testing.expectEqual(@as(u32, 9), setups.list[0].workspaces[2].display);
+    try testing.expect(setups.list[0].workspaces[2].moved and setups.list[0].workspaces[2].shown);
+    try testing.expectEqual(@as(u32, 4), setups.list[0].workspaces[5].display);
+    setups_parse("tatami-setups 0\n", &setups);
+    try testing.expectEqual(@as(u32, 0), setups.count);
+}
+
+test "the most setups there can be fit in the file" {
+    const widest = std.fmt.comptimePrint("setup {d} {d}", .{ std.math.maxInt(u64), std.math.maxInt(u64) }).len +
+        engine_module.workspaces_max * std.fmt.comptimePrint(" {d} 1 1", .{std.math.maxInt(u32)}).len + 1;
+    try testing.expect(setups_header.len + 1 + engine_module.setups_max * widest <= setups_bytes_max);
+}
 
 const two_windows =
     "window 186 501 4 1 1 0 0 0 0 1 2 7 -40 60 800 600 0 0 0 3 32768 0 logs\n" ++
